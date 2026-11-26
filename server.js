@@ -525,13 +525,27 @@ app.post(
 
 const SIGNUP_ROLES = ['partner', 'supplier', 'architect'];
 
+const availabilityLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many availability checks. Please wait a few seconds and try again.' },
+});
+
+const emptyToUndefined = (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v);
+
 // Live availability check used by the website signup form (rate limited, returns only a boolean)
 app.get(
   '/api/availability',
-  otpLimiter,
+  availabilityLimiter,
   wrap(async (req, res) => {
     const { phone, username } = parse(
-      z.object({ phone: phoneSchema.optional(), username: z.string().trim().min(3).max(60).optional() }),
+      z.object({
+        phone: z.preprocess(emptyToUndefined, phoneSchema.optional()),
+        username: z.preprocess(emptyToUndefined, z.string().trim().min(3).max(60).optional()),
+        role: z.preprocess(emptyToUndefined, z.enum(SIGNUP_ROLES).optional()),
+      }),
       req.query,
     );
     if (!phone && !username) throw new HttpError(400, 'Provide phone or username');
@@ -574,7 +588,7 @@ app.post(
           username: body.username,
           password_hash: await bcrypt.hash(body.password, 10),
         })
-        .select('id, role')
+        .select('id, role, username')
         .single(),
     );
     const { error: baseProfileErr } = await supabase.from('profiles').insert({ user_id: user.id });
@@ -592,7 +606,7 @@ app.post(
       console.error('[supabase]', profileError);
       throw new HttpError(500, 'Database error');
     }
-    res.status(201).json({ success: true, uuid: user.id, role: user.role, ...signTokens(user) });
+    res.status(201).json({ success: true, uuid: user.id, role: user.role, username: user.username, ...signTokens(user) });
   }),
 );
 
