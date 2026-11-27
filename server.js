@@ -2581,6 +2581,126 @@ const cartRequestSchema = z.object({
   items: z.array(cartItemSchema).min(1).max(100),
 });
 
+// ---------- order assignment metadata (persists unit bundles & partner acceptance cleanly across DB schemas) ----------
+const ASSIGN_META_PATH = "orders/assignments_meta.json";
+let metaWriteQueue = Promise.resolve();
+
+const loadAssignmentsMeta = async () => {
+  try {
+    const { data, error } = await supabase.storage.from(STORAGE_BUCKET).download(ASSIGN_META_PATH);
+    if (error || !data) return {};
+    const txt = await data.text();
+    const parsed = JSON.parse(txt);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+};
+
+const updateAssignmentsMeta = (mutator) => {
+  const run = metaWriteQueue.then(async () => {
+    const meta = await loadAssignmentsMeta();
+    const next = (await mutator(meta)) || meta;
+    await supabase.storage
+      .from(STORAGE_BUCKET)
+      .upload(ASSIGN_META_PATH, Buffer.from(JSON.stringify(next), "utf8"), {
+        contentType: "application/json",
+        upsert: true,
+      });
+    return next;
+  });
+  metaWriteQueue = run.catch(() => {});
+  return run;
+};
+
+const getEffectiveAssignStatus = (row, metaEntry) => {
+  const raw = String(row?.status || "unassigned");
+  if (raw === "completed" || raw === "cancelled") return raw;
+  if (!row?.partner_id) return "unassigned";
+  if (raw === "in_progress" || metaEntry?.accepted) return "in_progress";
+  return "assigned";
+};
+
+const loadBusyAssignmentsMap = async (metaOverride) => {
+  const meta = metaOverride || (await loadAssignmentsMeta());
+  const rowsRes = await supabase
+    .from("order_assignments")
+    .select("id, order_id, work_type, partner_id, status, assigned_at, created_at, cart_requests(order_no, status, client_name, client_phone, location_name, clients(name, phone)), order_items(id, work_type, work_unit, requirement_type)")
+    .not("partner_id", "is", null)
+    .in("status", ["assigned", "in_progress"])
+    .order("assigned_at", { ascending: false })
+    .limit(500);
+  const rows = (!rowsRes.error && rowsRes.data) ? rowsRes.data : [];
+  const map = new Map();
+  for (const r of rows) {
+    if (!r.partner_id || r.cart_requests?.status === "closed") continue;
+    const m = meta[r.id] || {};
+    const effStatus = getEffectiveAssignStatus(r, m);
+    if (effStatus !== "assigned" && effStatus !== "in_progress") continue;
+    const units = Array.isArray(r.order_items) && r.order_items.length
+      ? r.order_items.map((it) => ({
+          id: it.id,
+          work_type: it.work_type,
+          work_unit: it.work_unit,
+          requirement_type: it.requirement_type,
+        }))
+      : (Array.isArray(m.units) ? m.units : []);
+    const summary = {
+      assignment_id: r.id,
+      order_id: r.order_id,
+      order_no: r.cart_requests?.order_no || null,
+      client_name: r.cart_requests?.clients?.name || r.cart_requests?.client_name || "Client",
+      client_phone: r.cart_requests?.clients?.phone || r.cart_requests?.client_phone || "",
+      location_name: r.cart_requests?.location_name || "-",
+      work_type: r.work_type,
+      status: effStatus,
+      accepted: effStatus === "in_progress",
+      is_combo: !!m.is_combo || units.length > 1,
+      units,
+      assigned_at: r.assigned_at || r.created_at,
+      accepted_at: m.accepted_at || null,
+    };
+    if (!map.has(r.partner_id)) map.set(r.partner_id, []);
+    map.get(r.partner_id).push(summary);
+  }
+  return { map, meta };
+};
+
+const ensureOrderItems = async (order) => {
+  if (Array.isArray(order.order_items) && order.order_items.length) return order.order_items;
+  const rawItems = Array.isArray(order.items) ? order.items : [];
+  if (!rawItems.length) return [];
+  let assignments = Array.isArray(order.order_assignments) ? order.order_assignments : [];
+  const workTypes = [...new Set(rawItems.map((i) => i.category || "Interior Work"))];
+  const existingMap = Object.fromEntries(assignments.map((a) => [a.work_type, a.id]));
+  const missingTypes = workTypes.filter((wt) => !existingMap[wt]);
+  if (missingTypes.length) {
+    const ins = await supabase
+      .from("order_assignments")
+      .insert(missingTypes.map((work_type) => ({ order_id: order.id, work_type })))
+      .select("id, work_type, status, partner_id, assigned_at");
+    if (!ins.error && Array.isArray(ins.data)) {
+      ins.data.forEach((a) => {
+        existingMap[a.work_type] = a.id;
+        assignments.push(a);
+      });
+    }
+  }
+  const inserted = await supabase
+    .from("order_items")
+    .insert(
+      rawItems.map((i) => ({
+        order_id: order.id,
+        assignment_id: existingMap[i.category || "Interior Work"] || null,
+        work_type: i.category || "Interior Work",
+        work_unit: i.module || "Service",
+        requirement_type: ["new", "repair", "full_interior"].includes(i.mode) ? i.mode : "new",
+      })),
+    )
+    .select("id, assignment_id, work_type, work_unit, requirement_type");
+  return (!inserted.error && Array.isArray(inserted.data)) ? inserted.data : [];
+};
+
 // Cart sent by a signed-in client. Stored for the admin team only; there is no public read route.
 app.post(
   '/api/cart-requests',
@@ -2609,7 +2729,7 @@ app.post(
         .select('id, order_no')
         .single(),
     );
-    // one assignment per work type, so a partner can be assigned category-wise
+    // one assignment placeholder per work type initially; admin can assign individually per unit or merge/combo assign
     const workTypes = [...new Set(b.items.map((i) => i.category))];
     const assignments = db(
       await supabase.from('order_assignments').insert(workTypes.map((work_type) => ({ order_id: order.id, work_type }))).select('id, work_type'),
@@ -2632,7 +2752,7 @@ app.post(
   }),
 );
 
-// Orders of the signed-in website client (status: new = under process, contacted, closed)
+// Orders of the signed-in website client (status: new = under process, contacted = assigned & accepted, closed = completed)
 app.get(
   '/api/client/orders',
   publicLimiter,
@@ -2641,12 +2761,59 @@ app.get(
     const rows = db(
       await supabase
         .from('cart_requests')
-        .select('id, order_no, location_name, items, status, created_at, order_assignments(work_type, status)')
+        .select('id, order_no, location_name, items, status, created_at, order_assignments(id, work_type, status, partner_id, assigned_at), order_items(id, assignment_id, work_type, work_unit, requirement_type)')
         .eq('client_id', client.id)
         .order('created_at', { ascending: false })
         .limit(30),
     );
-    res.json({ success: true, data: rows });
+    const meta = await loadAssignmentsMeta();
+    const proIds = [...new Set(
+      rows.flatMap((o) => (o.order_assignments || []).map((a) => a.partner_id).filter(Boolean)),
+    )];
+    const proMap = new Map();
+    if (proIds.length) {
+      const [uRes, pRes] = await Promise.all([
+        supabase.from("users").select("id, role, username").in("id", proIds),
+        supabase.from("profiles").select("user_id, business_name, full_name").in("user_id", proIds),
+      ]);
+      const profByUser = new Map(((!pRes.error && pRes.data) ? pRes.data : []).map((p) => [p.user_id, p]));
+      ((!uRes.error && uRes.data) ? uRes.data : []).forEach((u) => {
+        const p = profByUser.get(u.id) || {};
+        proMap.set(u.id, {
+          role: u.role,
+          username: u.username || "",
+          business_name: p.business_name || p.full_name || u.username || "",
+        });
+      });
+    }
+
+    const enriched = rows.map((o) => {
+      const assigns = (o.order_assignments || []).map((a) => {
+        const m = meta[a.id] || {};
+        const eff = getEffectiveAssignStatus(a, m);
+        const accepted = eff === "in_progress" || eff === "completed";
+        const pro = accepted && a.partner_id ? (proMap.get(a.partner_id) || null) : null;
+        return {
+          id: a.id,
+          work_type: a.work_type,
+          status: eff === "in_progress" ? "accepted" : eff === "assigned" ? "pending" : eff,
+          accepted,
+          is_combo: !!m.is_combo,
+          assigned_pro: pro,
+          accepted_at: m.accepted_at || null,
+        };
+      });
+      const anyAccepted = assigns.some((a) => a.accepted);
+      const effectiveOrderStatus = o.status === "closed" ? "closed" : (o.status === "contacted" || anyAccepted ? "contacted" : "new");
+      return {
+        ...o,
+        status: effectiveOrderStatus,
+        has_accepted_assignment: anyAccepted,
+        order_assignments: assigns,
+      };
+    });
+
+    res.json({ success: true, data: enriched });
   }),
 );
 
@@ -2658,20 +2825,41 @@ app.get(
     const rows = db(
       await supabase
         .from('order_assignments')
-        .select('id, order_id, work_type, status, assigned_at, created_at, cart_requests(order_no, location_name, status, created_at)')
+        .select('id, order_id, work_type, status, assigned_at, created_at, cart_requests(order_no, client_name, client_phone, location_name, latitude, longitude, status, created_at, clients(name, phone)), order_items(id, work_type, work_unit, requirement_type)')
         .eq('partner_id', req.params.uuid)
         .order('created_at', { ascending: false })
         .limit(100),
     );
-    const mapped = rows.map((r) => ({
-      id: r.id,
-      order_id: r.order_id,
-      order_no: r.cart_requests?.order_no || null,
-      location_name: r.cart_requests?.location_name || 'Client Site',
-      work_type: r.work_type,
-      status: r.status === 'assigned' ? 'pending' : r.status,
-      assigned_at: r.assigned_at || r.created_at,
-    }));
+    const meta = await loadAssignmentsMeta();
+    const mapped = rows.map((r) => {
+      const m = meta[r.id] || {};
+      const eff = getEffectiveAssignStatus(r, m);
+      const units = Array.isArray(r.order_items) && r.order_items.length
+        ? r.order_items.map((it) => ({
+            id: it.id,
+            work_type: it.work_type,
+            work_unit: it.work_unit,
+            requirement_type: it.requirement_type,
+          }))
+        : (Array.isArray(m.units) ? m.units : []);
+      return {
+        id: r.id,
+        order_id: r.order_id,
+        order_no: r.cart_requests?.order_no || null,
+        client_name: r.cart_requests?.clients?.name || r.cart_requests?.client_name || "Interagood Client",
+        client_phone: eff === "in_progress" || eff === "completed" ? (r.cart_requests?.clients?.phone || r.cart_requests?.client_phone || "") : "",
+        location_name: r.cart_requests?.location_name || 'Client Site',
+        latitude: r.cart_requests?.latitude ?? null,
+        longitude: r.cart_requests?.longitude ?? null,
+        work_type: r.work_type,
+        units,
+        is_combo: !!m.is_combo || units.length > 1,
+        status: eff === 'assigned' ? 'pending' : eff,
+        accepted: eff === "in_progress" || eff === "completed",
+        assigned_at: r.assigned_at || r.created_at,
+        accepted_at: m.accepted_at || null,
+      };
+    });
     res.json({ success: true, data: mapped });
   }),
 );
@@ -2680,8 +2868,20 @@ app.patch(
   '/api/users/:uuid/orders/:assignmentId',
   auth,
   wrap(async (req, res) => {
-    const { status } = parse(z.object({ status: z.enum(['pending', 'in_progress', 'completed']) }), req.body);
+    const rawBody = parse(z.object({ status: z.enum(['pending', 'accepted', 'in_progress', 'completed']) }), req.body);
+    const status = rawBody.status === 'accepted' ? 'in_progress' : rawBody.status;
     const dbStatus = status === 'pending' ? 'assigned' : status;
+
+    const existing = db(
+      await supabase
+        .from("order_assignments")
+        .select("id, order_id, partner_id, status")
+        .eq("id", req.params.assignmentId)
+        .eq("partner_id", req.params.uuid)
+        .maybeSingle(),
+    );
+    if (!existing) throw new HttpError(404, "Assigned order not found");
+
     const upd = await supabase
       .from('order_assignments')
       .update({ status: dbStatus })
@@ -2700,7 +2900,24 @@ app.patch(
           .eq('partner_id', req.params.uuid),
       );
     }
-    res.json({ success: true, status });
+
+    const now = new Date().toISOString();
+    await updateAssignmentsMeta((meta) => {
+      const prev = meta[req.params.assignmentId] || {};
+      meta[req.params.assignmentId] = {
+        ...prev,
+        accepted: status === "in_progress" || status === "completed" ? true : false,
+        accepted_at: status === "in_progress" ? (prev.accepted_at || now) : prev.accepted_at || null,
+        completed_at: status === "completed" ? now : null,
+      };
+      return meta;
+    });
+
+    if (status === "in_progress" || status === "completed") {
+      await supabase.from("cart_requests").update({ status: "contacted" }).eq("id", existing.order_id).eq("status", "new");
+    }
+
+    res.json({ success: true, status, accepted: status === "in_progress" || status === "completed" });
   }),
 );
 
@@ -2814,7 +3031,7 @@ app.get(
   }),
 );
 
-// Orders with the client, items and per-category assignment
+// Orders with the client, items and per-unit / combo assignments
 app.get(
   '/api/admin/orders',
   adminApiLimiter,
@@ -2824,12 +3041,59 @@ app.get(
       await supabase
         .from('cart_requests')
         .select(
-          'id, order_no, status, location_name, latitude, longitude, created_at, clients(id, name, phone), order_assignments(id, work_type, status, partner_id), order_items(work_type, work_unit, requirement_type)',
+          'id, order_no, status, client_name, client_phone, location_name, latitude, longitude, items, created_at, clients(id, name, phone), order_assignments(id, work_type, status, partner_id, assigned_at), order_items(id, assignment_id, work_type, work_unit, requirement_type)',
         )
         .order('created_at', { ascending: false })
         .limit(200),
     );
-    res.json({ success: true, data: rows });
+
+    const meta = await loadAssignmentsMeta();
+    const assigneeIds = [...new Set(
+      rows.flatMap((o) => (o.order_assignments || []).map((a) => a.partner_id).filter(Boolean)),
+    )];
+    const assigneeMap = new Map();
+    if (assigneeIds.length) {
+      const [uRes, pRes] = await Promise.all([
+        supabase.from("users").select("id, role, username, phone").in("id", assigneeIds),
+        supabase.from("profiles").select("user_id, business_name, full_name").in("user_id", assigneeIds),
+      ]);
+      const pMap = new Map(((!pRes.error && pRes.data) ? pRes.data : []).map((p) => [p.user_id, p]));
+      ((!uRes.error && uRes.data) ? uRes.data : []).forEach((u) => {
+        const p = pMap.get(u.id) || {};
+        assigneeMap.set(u.id, {
+          id: u.id,
+          role: u.role,
+          username: u.username || "",
+          business_name: p.business_name || p.full_name || u.username || "",
+          full_name: p.full_name || "",
+          phone: u.phone || "",
+        });
+      });
+    }
+
+    const enriched = [];
+    for (const o of rows) {
+      const guaranteedItems = await ensureOrderItems(o);
+      const assigns = (o.order_assignments || []).map((a) => {
+        const m = meta[a.id] || {};
+        const eff = getEffectiveAssignStatus(a, m);
+        const linkedCount = guaranteedItems.filter((it) => it.assignment_id === a.id).length;
+        return {
+          ...a,
+          effective_status: eff,
+          accepted: eff === "in_progress" || eff === "completed",
+          is_combo: !!m.is_combo || linkedCount > 1,
+          assignee: a.partner_id ? (assigneeMap.get(a.partner_id) || null) : null,
+          accepted_at: m.accepted_at || null,
+        };
+      });
+      enriched.push({
+        ...o,
+        order_items: guaranteedItems,
+        order_assignments: assigns,
+      });
+    }
+    res.json({ success: true, data: enriched });
   }),
 );
 
@@ -2858,13 +3122,14 @@ app.patch(
   }),
 );
 
-
 app.get(
   '/api/admin/users',
   adminApiLimiter,
   wrap(async (req, res) => {
     await getAdmin(req);
     const onlyOnline = req.query.online === 'true';
+    const onlyBusy = req.query.busy === 'true';
+    const onlyAssignable = req.query.assignable === 'true';
     const roleFilter = req.query.role && req.query.role !== 'all' ? String(req.query.role) : null;
     const profileCols = 'user_id, full_name, business_name, category_name, age, experience_years, shop_years, education, design_software, city, state, address, has_team, onboarding(ig_id, skill_level, payment_status, next_due_at), dashboard(is_online), users!inner(id, role, username, phone, created_at)';
     let profilesRes = await supabase.from('profiles').select(`${profileCols}, verified`).limit(300);
@@ -2872,6 +3137,7 @@ app.get(
       profilesRes = await supabase.from('profiles').select(profileCols).limit(300);
     }
     const profiles = db(profilesRes);
+    const { map: busyMap } = await loadBusyAssignmentsMap();
 
     // Fetch partner private samples for admin evaluation
     let privateSamples = [];
@@ -2902,6 +3168,8 @@ app.get(
     const list = profiles
       .map((p) => {
         const u = p.users || {};
+        const activeOrders = busyMap.get(p.user_id) || [];
+        const isBusy = activeOrders.length > 0;
         return {
           id: p.user_id,
           role: u.role,
@@ -2921,6 +3189,8 @@ app.get(
           state: p.state,
           address: p.address,
           is_online: !(p.dashboard && p.dashboard.is_online === false),
+          is_busy: isBusy,
+          active_orders: activeOrders,
           payment_status: p.onboarding ? p.onboarding.payment_status : null,
           has_team: !!p.has_team,
           has_tools: false,
@@ -2930,7 +3200,14 @@ app.get(
           created_at: u.created_at,
         };
       })
-      .filter((u) => u.role !== 'admin' && (!roleFilter || u.role === roleFilter) && (!onlyOnline || u.is_online));
+      .filter((u) => {
+        if (u.role === 'admin') return false;
+        if (roleFilter && u.role !== roleFilter) return false;
+        if (onlyOnline && !u.is_online) return false;
+        if (onlyBusy && !u.is_busy) return false;
+        if (onlyAssignable && (!['partner', 'architect'].includes(u.role) || !u.is_online || u.is_busy)) return false;
+        return true;
+      });
 
     res.json({ success: true, data: list });
   }),
@@ -2945,24 +3222,161 @@ app.post(
     const body = parse(
       z.object({
         assignment_id: z.string().uuid().optional(),
+        item_id: z.string().uuid().optional(),
+        item_ids: z.array(z.string().uuid()).min(1).max(100).optional(),
         partner_id: z.string().uuid(),
-        work_type: z.string().trim().max(100).optional(),
+        work_type: z.string().trim().max(120).optional(),
       }),
       req.body,
     );
     const assignee = await getUser(body.partner_id);
+    if (!['partner', 'architect'].includes(assignee.role)) {
+      throw new HttpError(400, 'Only Partners or Architects can be assigned to orders (not Suppliers).');
+    }
     if (!assignee.is_online) throw new HttpError(400, 'Selected professional is currently offline.');
 
-    if (body.assignment_id) {
+    const { map: busyMap } = await loadBusyAssignmentsMap();
+    if (busyMap.has(body.partner_id)) {
+      throw new HttpError(409, 'Selected Partner/Architect is busy on an active order.');
+    }
+
+    const now = new Date().toISOString();
+    const targetItemIds = body.item_ids && body.item_ids.length
+      ? [...new Set(body.item_ids)]
+      : (body.item_id ? [body.item_id] : []);
+
+    let finalAssignmentId = null;
+    let isCombo = false;
+    let assignedUnits = [];
+
+    if (targetItemIds.length) {
+      const orderItems = db(
+        await supabase
+          .from("order_items")
+          .select("id, order_id, assignment_id, work_type, work_unit, requirement_type")
+          .eq("order_id", orderId)
+          .in("id", targetItemIds),
+      );
+      if (orderItems.length !== targetItemIds.length) {
+        throw new HttpError(400, "One or more selected units were not found on this order.");
+      }
+
+      const existingOrderAssigns = db(
+        await supabase
+          .from("order_assignments")
+          .select("id, work_type, status, partner_id")
+          .eq("order_id", orderId),
+      );
+
+      // Prevent reassigning already-assigned or completed items silently
+      const assignById = new Map(existingOrderAssigns.map((a) => [a.id, a]));
+      for (const it of orderItems) {
+        const curAssign = it.assignment_id ? assignById.get(it.assignment_id) : null;
+        if (curAssign && curAssign.partner_id && ["assigned", "in_progress", "completed"].includes(curAssign.status)) {
+          throw new HttpError(409, `Unit "${it.work_unit}" is already assigned.`);
+        }
+      }
+
+      isCombo = orderItems.length > 1;
+      assignedUnits = orderItems.map((it) => ({
+        id: it.id,
+        work_type: it.work_type,
+        work_unit: it.work_unit,
+        requirement_type: it.requirement_type,
+      }));
+
+      const rawLabel = isCombo
+        ? (`Combo (${orderItems.length}): ${orderItems.map((i) => i.work_unit).join(" + ")}`).slice(0, 120)
+        : (`${orderItems[0].work_unit} (${orderItems[0].work_type})`).slice(0, 120);
+
+      // Reuse an existing unassigned assignment exclusively tied to these items if possible, or create a unique label
+      const allOrderItems = db(
+        await supabase.from("order_items").select("id, assignment_id").eq("order_id", orderId),
+      );
+      const targetIdSet = new Set(targetItemIds);
+      let reusableAssign = null;
+      const oldAssignIds = [...new Set(orderItems.map((i) => i.assignment_id).filter(Boolean))];
+      for (const aid of oldAssignIds) {
+        const a = assignById.get(aid);
+        if (!a || a.partner_id || a.status !== "unassigned") continue;
+        const linked = allOrderItems.filter((x) => x.assignment_id === aid);
+        if (linked.every((x) => targetIdSet.has(x.id))) {
+          reusableAssign = a;
+          break;
+        }
+      }
+
+      const takenLabels = new Set(
+        existingOrderAssigns
+          .filter((a) => !reusableAssign || a.id !== reusableAssign.id)
+          .map((a) => a.work_type),
+      );
+      let uniqueLabel = rawLabel;
+      let suffix = 2;
+      while (takenLabels.has(uniqueLabel)) {
+        uniqueLabel = `${rawLabel.slice(0, 108)} #${suffix++}`;
+      }
+
+      if (reusableAssign) {
+        db(
+          await supabase
+            .from("order_assignments")
+            .update({
+              work_type: uniqueLabel,
+              partner_id: body.partner_id,
+              status: "assigned",
+              assigned_at: now,
+            })
+            .eq("id", reusableAssign.id)
+            .eq("order_id", orderId),
+        );
+        finalAssignmentId = reusableAssign.id;
+      } else {
+        const created = db(
+          await supabase
+            .from("order_assignments")
+            .insert({
+              order_id: orderId,
+              work_type: uniqueLabel,
+              partner_id: body.partner_id,
+              status: "assigned",
+              assigned_at: now,
+            })
+            .select("id")
+            .single(),
+        );
+        finalAssignmentId = created.id;
+      }
+
+      db(
+        await supabase
+          .from("order_items")
+          .update({ assignment_id: finalAssignmentId })
+          .eq("order_id", orderId)
+          .in("id", targetItemIds),
+      );
+
+      // Clean up orphaned unassigned assignment placeholders that have 0 remaining items
+      const updatedItems = db(
+        await supabase.from("order_items").select("assignment_id").eq("order_id", orderId),
+      );
+      const activeAssignIds = new Set(updatedItems.map((x) => x.assignment_id).filter(Boolean));
+      for (const a of existingOrderAssigns) {
+        if (a.id !== finalAssignmentId && !a.partner_id && a.status === "unassigned" && !activeAssignIds.has(a.id)) {
+          await supabase.from("order_assignments").delete().eq("id", a.id).eq("order_id", orderId);
+        }
+      }
+    } else if (body.assignment_id) {
       db(
         await supabase
           .from('order_assignments')
-          .update({ partner_id: body.partner_id, status: 'assigned' })
+          .update({ partner_id: body.partner_id, status: 'assigned', assigned_at: now })
           .eq('id', body.assignment_id)
           .eq('order_id', orderId),
       );
+      finalAssignmentId = body.assignment_id;
     } else {
-      db(
+      const created = db(
         await supabase
           .from('order_assignments')
           .insert({
@@ -2970,11 +3384,39 @@ app.post(
             work_type: body.work_type || assignee.category_name || assignee.role,
             partner_id: body.partner_id,
             status: 'assigned',
-          }),
+            assigned_at: now,
+          })
+          .select("id")
+          .single(),
       );
+      finalAssignmentId = created.id;
     }
-    await supabase.from('cart_requests').update({ status: 'contacted' }).eq('id', orderId).eq('status', 'new');
-    res.json({ success: true, assigned_to: assignee.business_name || assignee.username });
+
+    if (finalAssignmentId) {
+      await updateAssignmentsMeta((meta) => {
+        meta[finalAssignmentId] = {
+          accepted: false,
+          accepted_at: null,
+          is_combo: isCombo,
+          item_ids: targetItemIds,
+          units: assignedUnits,
+        };
+        return meta;
+      });
+    }
+
+    res.json({
+      success: true,
+      assignment_id: finalAssignmentId,
+      is_combo: isCombo,
+      assigned_to: assignee.business_name || assignee.username,
+      assignee: {
+        id: assignee.id,
+        role: assignee.role,
+        username: assignee.username,
+        business_name: assignee.business_name || assignee.full_name || assignee.username,
+      },
+    });
   }),
 );
 
