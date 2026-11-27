@@ -2632,9 +2632,12 @@ const loadBusyAssignmentsMap = async (metaOverride) => {
     .limit(500);
   const rows = (!rowsRes.error && rowsRes.data) ? rowsRes.data : [];
   const map = new Map();
+  const cancelledMap = (meta._orders && typeof meta._orders === "object") ? meta._orders : {};
   for (const r of rows) {
-    if (!r.partner_id || r.cart_requests?.status === "closed") continue;
+    if (!r.partner_id || r.cart_requests?.status === "closed" || r.cart_requests?.status === "cancelled") continue;
+    if (cancelledMap[r.order_id]?.cancelled) continue;
     const m = meta[r.id] || {};
+    if (m.cancelled_by_client) continue;
     const effStatus = getEffectiveAssignStatus(r, m);
     if (effStatus !== "assigned" && effStatus !== "in_progress") continue;
     const units = Array.isArray(r.order_items) && r.order_items.length
@@ -2787,27 +2790,34 @@ app.get(
       });
     }
 
+    const orderMetaMap = (meta._orders && typeof meta._orders === "object") ? meta._orders : {};
     const enriched = rows.map((o) => {
+      const oMeta = orderMetaMap[o.id] || {};
+      const isCancelled = !!oMeta.cancelled || o.status === "cancelled";
       const assigns = (o.order_assignments || []).map((a) => {
         const m = meta[a.id] || {};
-        const eff = getEffectiveAssignStatus(a, m);
-        const accepted = eff === "in_progress" || eff === "completed";
+        const eff = isCancelled ? "cancelled" : getEffectiveAssignStatus(a, m);
+        const accepted = !isCancelled && (eff === "in_progress" || eff === "completed");
         const pro = accepted && a.partner_id ? (proMap.get(a.partner_id) || null) : null;
         return {
           id: a.id,
           work_type: a.work_type,
-          status: eff === "in_progress" ? "accepted" : eff === "assigned" ? "pending" : eff,
+          status: isCancelled ? "cancelled" : (eff === "in_progress" ? "accepted" : eff === "assigned" ? "pending" : eff),
           accepted,
           is_combo: !!m.is_combo,
           assigned_pro: pro,
-          accepted_at: m.accepted_at || null,
+          accepted_at: accepted ? (m.accepted_at || null) : null,
         };
       });
-      const anyAccepted = assigns.some((a) => a.accepted);
-      const effectiveOrderStatus = o.status === "closed" ? "closed" : (o.status === "contacted" || anyAccepted ? "contacted" : "new");
+      const anyAccepted = !isCancelled && assigns.some((a) => a.accepted);
+      const effectiveOrderStatus = isCancelled
+        ? "cancelled"
+        : (o.status === "closed" ? "closed" : (anyAccepted ? "contacted" : "new"));
       return {
         ...o,
         status: effectiveOrderStatus,
+        cancelled_by_client: isCancelled,
+        cancelled_at: oMeta.cancelled_at || null,
         has_accepted_assignment: anyAccepted,
         order_assignments: assigns,
       };
@@ -2817,11 +2827,88 @@ app.get(
   }),
 );
 
+// Client cancels their order -> full system reverse (cancels order, frees assigned Partner/Architect, updates Admin & Partner)
+app.post(
+  '/api/client/orders/:id/cancel',
+  publicLimiter,
+  wrap(async (req, res) => {
+    const client = await getClient(req);
+    const orderId = parse(z.string().uuid(), req.params.id);
+    const order = db(
+      await supabase
+        .from('cart_requests')
+        .select('id, client_id, status')
+        .eq('id', orderId)
+        .eq('client_id', client.id)
+        .maybeSingle(),
+    );
+    if (!order) throw new HttpError(404, 'Order not found');
+
+    const currentMeta = await loadAssignmentsMeta();
+    const existingOrderMeta = (currentMeta._orders && currentMeta._orders[orderId]) || {};
+    if (existingOrderMeta.cancelled || order.status === 'cancelled') {
+      return res.json({ success: true, status: 'cancelled', message: 'Order is already cancelled.' });
+    }
+    if (order.status === 'closed') {
+      throw new HttpError(409, 'Completed order cannot be cancelled.');
+    }
+
+    const now = new Date().toISOString();
+    const orderAssigns = db(
+      await supabase
+        .from('order_assignments')
+        .select('id, partner_id, status')
+        .eq('order_id', orderId),
+    );
+
+    if (orderAssigns.length) {
+      db(
+        await supabase
+          .from('order_assignments')
+          .update({ status: 'cancelled', partner_id: null })
+          .eq('order_id', orderId),
+      );
+    }
+
+    await updateAssignmentsMeta((meta) => {
+      if (!meta._orders || typeof meta._orders !== 'object') meta._orders = {};
+      meta._orders[orderId] = {
+        cancelled: true,
+        cancelled_by: 'client',
+        cancelled_at: now,
+      };
+      for (const a of orderAssigns) {
+        const prev = meta[a.id] || {};
+        meta[a.id] = {
+          ...prev,
+          accepted: false,
+          cancelled_by_client: true,
+          cancelled_at: now,
+          cancelled_pro_id: a.partner_id || prev.cancelled_pro_id || null,
+        };
+      }
+      return meta;
+    });
+
+    const upd = await supabase.from('cart_requests').update({ status: 'cancelled' }).eq('id', orderId);
+    if (upd.error) {
+      db(await supabase.from('cart_requests').update({ status: 'closed' }).eq('id', orderId));
+    }
+
+    res.json({
+      success: true,
+      status: 'cancelled',
+      message: 'Order cancelled and partner assignment reversed.',
+    });
+  }),
+);
+
 // ---------- assigned orders for Partner / Supplier / Architect ----------
 app.get(
   '/api/users/:uuid/orders',
   auth,
   wrap(async (req, res) => {
+    const user = await getUser(req.params.uuid);
     const rows = db(
       await supabase
         .from('order_assignments')
@@ -2831,35 +2918,49 @@ app.get(
         .limit(100),
     );
     const meta = await loadAssignmentsMeta();
-    const mapped = rows.map((r) => {
-      const m = meta[r.id] || {};
-      const eff = getEffectiveAssignStatus(r, m);
-      const units = Array.isArray(r.order_items) && r.order_items.length
-        ? r.order_items.map((it) => ({
-            id: it.id,
-            work_type: it.work_type,
-            work_unit: it.work_unit,
-            requirement_type: it.requirement_type,
-          }))
-        : (Array.isArray(m.units) ? m.units : []);
-      return {
-        id: r.id,
-        order_id: r.order_id,
-        order_no: r.cart_requests?.order_no || null,
-        client_name: r.cart_requests?.clients?.name || r.cart_requests?.client_name || "Interagood Client",
-        client_phone: eff === "in_progress" || eff === "completed" ? (r.cart_requests?.clients?.phone || r.cart_requests?.client_phone || "") : "",
-        location_name: r.cart_requests?.location_name || 'Client Site',
-        latitude: r.cart_requests?.latitude ?? null,
-        longitude: r.cart_requests?.longitude ?? null,
-        work_type: r.work_type,
-        units,
-        is_combo: !!m.is_combo || units.length > 1,
-        status: eff === 'assigned' ? 'pending' : eff,
-        accepted: eff === "in_progress" || eff === "completed",
-        assigned_at: r.assigned_at || r.created_at,
-        accepted_at: m.accepted_at || null,
-      };
-    });
+    const orderMetaMap = (meta._orders && typeof meta._orders === "object") ? meta._orders : {};
+    const myUsername = String(user.username || "").trim().toLowerCase();
+
+    const mapped = rows
+      .filter((r) => {
+        const m = meta[r.id] || {};
+        if (r.status === 'cancelled' || r.status === 'unassigned') return false;
+        if (orderMetaMap[r.order_id]?.cancelled || m.cancelled_by_client) return false;
+        if (r.cart_requests?.status === 'cancelled') return false;
+        if (m.target_username && myUsername && String(m.target_username).trim().toLowerCase() !== myUsername) return false;
+        return true;
+      })
+      .map((r) => {
+        const m = meta[r.id] || {};
+        const eff = getEffectiveAssignStatus(r, m);
+        const units = Array.isArray(r.order_items) && r.order_items.length
+          ? r.order_items.map((it) => ({
+              id: it.id,
+              work_type: it.work_type,
+              work_unit: it.work_unit,
+              requirement_type: it.requirement_type,
+            }))
+          : (Array.isArray(m.units) ? m.units : []);
+        return {
+          id: r.id,
+          contract_id: 'CTR-' + String(r.id).slice(0, 8).toUpperCase(),
+          order_id: r.order_id,
+          order_no: r.cart_requests?.order_no || null,
+          order_created_at: r.cart_requests?.created_at || r.created_at,
+          client_name: r.cart_requests?.clients?.name || r.cart_requests?.client_name || "Interagood Client",
+          client_phone: eff === "in_progress" || eff === "completed" ? (r.cart_requests?.clients?.phone || r.cart_requests?.client_phone || "") : "",
+          location_name: r.cart_requests?.location_name || 'Client Site',
+          latitude: r.cart_requests?.latitude ?? null,
+          longitude: r.cart_requests?.longitude ?? null,
+          work_type: r.work_type,
+          units,
+          is_combo: !!m.is_combo || units.length > 1,
+          status: eff === 'assigned' ? 'pending' : eff,
+          accepted: eff === "in_progress" || eff === "completed",
+          assigned_at: r.assigned_at || r.created_at,
+          accepted_at: m.accepted_at || null,
+        };
+      });
     res.json({ success: true, data: mapped });
   }),
 );
@@ -2868,9 +2969,8 @@ app.patch(
   '/api/users/:uuid/orders/:assignmentId',
   auth,
   wrap(async (req, res) => {
-    const rawBody = parse(z.object({ status: z.enum(['pending', 'accepted', 'in_progress', 'completed']) }), req.body);
-    const status = rawBody.status === 'accepted' ? 'in_progress' : rawBody.status;
-    const dbStatus = status === 'pending' ? 'assigned' : status;
+    const rawBody = parse(z.object({ status: z.enum(['pending', 'accepted', 'in_progress', 'completed', 'declined']) }), req.body);
+    const user = await getUser(req.params.uuid);
 
     const existing = db(
       await supabase
@@ -2882,6 +2982,67 @@ app.patch(
     );
     if (!existing) throw new HttpError(404, "Assigned order not found");
 
+    const curMeta = await loadAssignmentsMeta();
+    const curAssignMeta = curMeta[existing.id] || {};
+    if ((curMeta._orders && curMeta._orders[existing.order_id]?.cancelled) || curAssignMeta.cancelled_by_client) {
+      throw new HttpError(409, "Order was cancelled by the client.");
+    }
+    const myUsername = String(user.username || "").trim().toLowerCase();
+    if (curAssignMeta.target_username && myUsername && String(curAssignMeta.target_username).trim().toLowerCase() !== myUsername) {
+      throw new HttpError(403, "This contract is assigned to a different username.");
+    }
+
+    const now = new Date().toISOString();
+
+    if (rawBody.status === 'declined') {
+      db(
+        await supabase
+          .from('order_assignments')
+          .update({ partner_id: null, status: 'unassigned', assigned_at: null })
+          .eq('id', req.params.assignmentId)
+          .eq('partner_id', req.params.uuid),
+      );
+
+      const updatedMeta = await updateAssignmentsMeta((meta) => {
+        const prev = meta[req.params.assignmentId] || {};
+        meta[req.params.assignmentId] = {
+          ...prev,
+          accepted: false,
+          accepted_at: null,
+          target_username: null,
+          last_declined: {
+            partner_id: user.id,
+            username: user.username || '',
+            business_name: user.business_name || user.full_name || user.username || '',
+            role: user.role,
+            declined_at: now,
+          },
+        };
+        return meta;
+      });
+
+      // Keep order under process if no other assignment on this order is currently accepted
+      const siblingAssigns = db(
+        await supabase
+          .from('order_assignments')
+          .select('id, status, partner_id')
+          .eq('order_id', existing.order_id),
+      );
+      const anySiblingAccepted = siblingAssigns.some((a) => {
+        if (a.id === existing.id) return false;
+        const eff = getEffectiveAssignStatus(a, updatedMeta[a.id] || {});
+        return eff === 'in_progress' || eff === 'completed';
+      });
+      if (!anySiblingAccepted) {
+        await supabase.from('cart_requests').update({ status: 'new' }).eq('id', existing.order_id).eq('status', 'contacted');
+      }
+
+      return res.json({ success: true, status: 'declined', returned_to: 'admin' });
+    }
+
+    const status = rawBody.status === 'accepted' ? 'in_progress' : rawBody.status;
+    const dbStatus = status === 'pending' ? 'assigned' : status;
+
     const upd = await supabase
       .from('order_assignments')
       .update({ status: dbStatus })
@@ -2890,7 +3051,6 @@ app.patch(
       .select('id, status')
       .maybeSingle();
     if (upd.error) {
-      // Fallback if DB check constraint hasn't added in_progress yet
       const fbStatus = status === 'completed' ? 'completed' : 'assigned';
       db(
         await supabase
@@ -2901,7 +3061,6 @@ app.patch(
       );
     }
 
-    const now = new Date().toISOString();
     await updateAssignmentsMeta((meta) => {
       const prev = meta[req.params.assignmentId] || {};
       meta[req.params.assignmentId] = {
@@ -2917,7 +3076,7 @@ app.patch(
       await supabase.from("cart_requests").update({ status: "contacted" }).eq("id", existing.order_id).eq("status", "new");
     }
 
-    res.json({ success: true, status, accepted: status === "in_progress" || status === "completed" });
+    res.json({ success: true, status, accepted: status === "in_progress" || status === "completed", returned_to: 'client' });
   }),
 );
 
@@ -3071,24 +3230,32 @@ app.get(
       });
     }
 
+    const orderMetaMap = (meta._orders && typeof meta._orders === "object") ? meta._orders : {};
     const enriched = [];
     for (const o of rows) {
       const guaranteedItems = await ensureOrderItems(o);
+      const oMeta = orderMetaMap[o.id] || {};
+      const cancelledByClient = !!oMeta.cancelled || o.status === 'cancelled';
       const assigns = (o.order_assignments || []).map((a) => {
         const m = meta[a.id] || {};
-        const eff = getEffectiveAssignStatus(a, m);
+        const eff = cancelledByClient ? 'cancelled' : getEffectiveAssignStatus(a, m);
         const linkedCount = guaranteedItems.filter((it) => it.assignment_id === a.id).length;
         return {
           ...a,
           effective_status: eff,
-          accepted: eff === "in_progress" || eff === "completed",
+          accepted: !cancelledByClient && (eff === "in_progress" || eff === "completed"),
           is_combo: !!m.is_combo || linkedCount > 1,
-          assignee: a.partner_id ? (assigneeMap.get(a.partner_id) || null) : null,
+          target_username: m.target_username || null,
+          last_declined: m.last_declined || null,
+          assignee: !cancelledByClient && a.partner_id ? (assigneeMap.get(a.partner_id) || null) : null,
           accepted_at: m.accepted_at || null,
         };
       });
       enriched.push({
         ...o,
+        status: cancelledByClient ? 'cancelled' : o.status,
+        cancelled_by_client: cancelledByClient,
+        cancelled_at: oMeta.cancelled_at || null,
         order_items: guaranteedItems,
         order_assignments: assigns,
       });
@@ -3225,13 +3392,27 @@ app.post(
         item_id: z.string().uuid().optional(),
         item_ids: z.array(z.string().uuid()).min(1).max(100).optional(),
         partner_id: z.string().uuid(),
+        partner_username: z.string().trim().min(1).max(60).optional(),
         work_type: z.string().trim().max(120).optional(),
       }),
       req.body,
     );
+    const orderRow = db(await supabase.from('cart_requests').select('id, status').eq('id', orderId).maybeSingle());
+    if (!orderRow) throw new HttpError(404, 'Order not found');
+    const preMeta = await loadAssignmentsMeta();
+    if (preMeta._orders?.[orderId]?.cancelled || orderRow.status === 'closed' || orderRow.status === 'cancelled') {
+      throw new HttpError(409, 'Cancelled or completed orders cannot be assigned.');
+    }
+
     const assignee = await getUser(body.partner_id);
     if (!['partner', 'architect'].includes(assignee.role)) {
       throw new HttpError(400, 'Only Partners or Architects can be assigned to orders (not Suppliers).');
+    }
+    if (!assignee.username) {
+      throw new HttpError(400, 'Selected Partner/Architect has no valid username.');
+    }
+    if (body.partner_username && String(assignee.username).toLowerCase() !== String(body.partner_username).toLowerCase()) {
+      throw new HttpError(409, 'Username verification failed for selected Partner/Architect.');
     }
     if (!assignee.is_online) throw new HttpError(400, 'Selected professional is currently offline.');
 
@@ -3398,6 +3579,9 @@ app.post(
           accepted: false,
           accepted_at: null,
           is_combo: isCombo,
+          target_username: assignee.username,
+          target_partner_id: assignee.id,
+          last_declined: null,
           item_ids: targetItemIds,
           units: assignedUnits,
         };
