@@ -2851,19 +2851,45 @@ app.get(
     const rows = db(
       await supabase
         .from('cart_requests')
-        .select('id, order_no, location_name, items, status, created_at, order_assignments(id, work_type, status, partner_id, assigned_at), order_items(id, assignment_id, work_type, work_unit, requirement_type)')
+        .select('id, order_no, client_name, client_phone, location_name, items, status, created_at')
         .eq('client_id', client.id)
         .order('created_at', { ascending: false })
         .limit(30),
     );
-    const meta = await loadAssignmentsMeta();
-    const proIds = [...new Set(
-      rows.flatMap((o) => (o.order_assignments || []).map((a) => a.partner_id).filter(Boolean)),
-    )];
+    if (!rows.length) {
+      return res.json({ success: true, data: [] });
+    }
+    const orderIds = rows.map((o) => o.id);
+    const [meta, assignRes, itemRes] = await Promise.all([
+      loadAssignmentsMeta(),
+      supabase
+        .from('order_assignments')
+        .select('id, order_id, work_type, status, partner_id, assigned_at')
+        .in('order_id', orderIds),
+      supabase
+        .from('order_items')
+        .select('id, order_id, assignment_id, work_type, work_unit, requirement_type')
+        .in('order_id', orderIds),
+    ]);
+    const allAssigns = (!assignRes.error && Array.isArray(assignRes.data)) ? assignRes.data : [];
+    const allItems = (!itemRes.error && Array.isArray(itemRes.data)) ? itemRes.data : [];
+
+    const assignsByOrder = new Map();
+    for (const a of allAssigns) {
+      if (!assignsByOrder.has(a.order_id)) assignsByOrder.set(a.order_id, []);
+      assignsByOrder.get(a.order_id).push(a);
+    }
+    const itemsByOrder = new Map();
+    for (const it of allItems) {
+      if (!itemsByOrder.has(it.order_id)) itemsByOrder.set(it.order_id, []);
+      itemsByOrder.get(it.order_id).push(it);
+    }
+
+    const proIds = [...new Set(allAssigns.map((a) => a.partner_id).filter(Boolean))];
     const proMap = new Map();
     if (proIds.length) {
       const [uRes, pRes] = await Promise.all([
-        supabase.from("users").select("id, role, username").in("id", proIds),
+        supabase.from("users").select("id, role, username, phone").in("id", proIds),
         supabase.from("profiles").select("user_id, business_name, full_name").in("user_id", proIds),
       ]);
       const profByUser = new Map(((!pRes.error && pRes.data) ? pRes.data : []).map((p) => [p.user_id, p]));
@@ -2873,6 +2899,7 @@ app.get(
           role: u.role,
           username: u.username || "",
           business_name: p.business_name || p.full_name || u.username || "",
+          phone: u.phone || "",
         });
       });
     }
@@ -2881,7 +2908,8 @@ app.get(
     const enriched = rows.map((o) => {
       const oMeta = orderMetaMap[o.id] || {};
       const isCancelled = !!oMeta.cancelled || o.status === "cancelled";
-      const assigns = (o.order_assignments || []).map((a) => {
+      const rawAssigns = assignsByOrder.get(o.id) || [];
+      const assigns = rawAssigns.map((a) => {
         const m = meta[a.id] || {};
         const eff = isCancelled ? "cancelled" : getEffectiveAssignStatus(a, m);
         const accepted = !isCancelled && (eff === "in_progress" || eff === "completed");
@@ -2902,10 +2930,13 @@ app.get(
         : (o.status === "closed" ? "closed" : (anyAccepted ? "contacted" : "new"));
       return {
         ...o,
+        client_name: o.client_name || client.name || "",
+        client_phone: o.client_phone || client.phone || "",
         status: effectiveOrderStatus,
         cancelled_by_client: isCancelled,
         cancelled_at: oMeta.cancelled_at || null,
         has_accepted_assignment: anyAccepted,
+        order_items: itemsByOrder.get(o.id) || [],
         order_assignments: assigns,
       };
     });
