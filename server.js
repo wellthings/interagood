@@ -2585,28 +2585,42 @@ const cartRequestSchema = z.object({
 const ASSIGN_META_PATH = "orders/assignments_meta.json";
 let metaWriteQueue = Promise.resolve();
 
-const loadAssignmentsMeta = async () => {
+const readJsonMetaFromBucket = async (bucket) => {
   try {
-    const { data, error } = await supabase.storage.from(STORAGE_BUCKET).download(ASSIGN_META_PATH);
-    if (error || !data) return {};
+    const { data, error } = await supabase.storage.from(bucket).download(ASSIGN_META_PATH);
+    if (error || !data) return null;
     const txt = await data.text();
     const parsed = JSON.parse(txt);
-    return parsed && typeof parsed === "object" ? parsed : {};
+    return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
-    return {};
+    return null;
   }
+};
+
+const loadAssignmentsMeta = async () => {
+  const priv = await readJsonMetaFromBucket(GUIDE_BUCKET);
+  if (priv) return priv;
+  const legacyPub = await readJsonMetaFromBucket(STORAGE_BUCKET);
+  return legacyPub || {};
 };
 
 const updateAssignmentsMeta = (mutator) => {
   const run = metaWriteQueue.then(async () => {
     const meta = await loadAssignmentsMeta();
     const next = (await mutator(meta)) || meta;
-    await supabase.storage
-      .from(STORAGE_BUCKET)
-      .upload(ASSIGN_META_PATH, Buffer.from(JSON.stringify(next), "utf8"), {
-        contentType: "application/json",
-        upsert: true,
-      });
+    const payload = Buffer.from(JSON.stringify(next), "utf8");
+    let up = await supabase.storage
+      .from(GUIDE_BUCKET)
+      .upload(ASSIGN_META_PATH, payload, { contentType: "application/json", upsert: true });
+    if (up.error) {
+      await supabase.storage.createBucket(GUIDE_BUCKET, { public: false }).catch(() => {});
+      up = await supabase.storage
+        .from(GUIDE_BUCKET)
+        .upload(ASSIGN_META_PATH, payload, { contentType: "application/json", upsert: true });
+    }
+    if (up.error) {
+      console.error("[assignments_meta] upload error:", up.error.message);
+    }
     return next;
   });
   metaWriteQueue = run.catch(() => {});
@@ -2621,40 +2635,113 @@ const getEffectiveAssignStatus = (row, metaEntry) => {
   return "assigned";
 };
 
+const loadOrdersAndItemsForAssignments = async (assignments) => {
+  const orderIds = [...new Set(assignments.map((r) => r.order_id).filter(Boolean))];
+  if (!orderIds.length) {
+    return { orderMap: new Map(), clientMap: new Map(), itemsByAssign: new Map(), itemsByOrder: new Map() };
+  }
+  const [ordRes, itemRes] = await Promise.all([
+    supabase
+      .from("cart_requests")
+      .select("id, client_id, order_no, status, client_name, client_phone, location_name, latitude, longitude, items, created_at")
+      .in("id", orderIds),
+    supabase
+      .from("order_items")
+      .select("id, order_id, assignment_id, work_type, work_unit, requirement_type")
+      .in("order_id", orderIds),
+  ]);
+  const orders = (!ordRes.error && Array.isArray(ordRes.data)) ? ordRes.data : [];
+  const orderMap = new Map(orders.map((o) => [o.id, o]));
+
+  const clientIds = [...new Set(orders.map((o) => o.client_id).filter(Boolean))];
+  const clientMap = new Map();
+  if (clientIds.length) {
+    const clRes = await supabase.from("clients").select("id, name, phone").in("id", clientIds);
+    if (!clRes.error && Array.isArray(clRes.data)) {
+      clRes.data.forEach((c) => clientMap.set(c.id, c));
+    }
+  }
+
+  const items = (!itemRes.error && Array.isArray(itemRes.data)) ? itemRes.data : [];
+  const itemsByAssign = new Map();
+  const itemsByOrder = new Map();
+  for (const it of items) {
+    if (it.assignment_id) {
+      if (!itemsByAssign.has(it.assignment_id)) itemsByAssign.set(it.assignment_id, []);
+      itemsByAssign.get(it.assignment_id).push(it);
+    }
+    if (!itemsByOrder.has(it.order_id)) itemsByOrder.set(it.order_id, []);
+    itemsByOrder.get(it.order_id).push(it);
+  }
+  return { orderMap, clientMap, itemsByAssign, itemsByOrder };
+};
+
+const resolveAssignmentUnits = (row, metaEntry, order, itemsByAssign, itemsByOrder) => {
+  const linked = itemsByAssign.get(row.id);
+  if (Array.isArray(linked) && linked.length) {
+    return linked.map((it) => ({
+      id: it.id,
+      work_type: it.work_type,
+      work_unit: it.work_unit,
+      requirement_type: it.requirement_type,
+    }));
+  }
+  if (Array.isArray(metaEntry?.units) && metaEntry.units.length) {
+    return metaEntry.units;
+  }
+  const orderItems = itemsByOrder.get(row.order_id) || [];
+  const unlinkedMatch = orderItems.filter((it) => !it.assignment_id && it.work_type === row.work_type);
+  if (unlinkedMatch.length) {
+    return unlinkedMatch.map((it) => ({
+      id: it.id,
+      work_type: it.work_type,
+      work_unit: it.work_unit,
+      requirement_type: it.requirement_type,
+    }));
+  }
+  if (order && Array.isArray(order.items) && order.items.length) {
+    const matchedRaw = order.items.filter((i) => !row.work_type || (i.category || i.work_type) === row.work_type);
+    const srcRaw = matchedRaw.length ? matchedRaw : order.items;
+    return srcRaw.map((i, idx) => ({
+      id: `raw_${row.id}_${idx}`,
+      work_type: i.category || i.work_type || row.work_type || "Interior Work",
+      work_unit: i.module || i.work_unit || row.work_type || "Service",
+      requirement_type: i.mode || i.requirement_type || "new",
+    }));
+  }
+  return [];
+};
+
 const loadBusyAssignmentsMap = async (metaOverride) => {
   const meta = metaOverride || (await loadAssignmentsMeta());
   const rowsRes = await supabase
     .from("order_assignments")
-    .select("id, order_id, work_type, partner_id, status, assigned_at, created_at, cart_requests(order_no, status, client_name, client_phone, location_name, clients(name, phone)), order_items(id, work_type, work_unit, requirement_type)")
+    .select("id, order_id, work_type, partner_id, status, assigned_at, created_at")
     .not("partner_id", "is", null)
     .in("status", ["assigned", "in_progress"])
     .order("assigned_at", { ascending: false })
     .limit(500);
   const rows = (!rowsRes.error && rowsRes.data) ? rowsRes.data : [];
+  const { orderMap, clientMap, itemsByAssign, itemsByOrder } = await loadOrdersAndItemsForAssignments(rows);
   const map = new Map();
   const cancelledMap = (meta._orders && typeof meta._orders === "object") ? meta._orders : {};
   for (const r of rows) {
-    if (!r.partner_id || r.cart_requests?.status === "closed" || r.cart_requests?.status === "cancelled") continue;
+    const ord = orderMap.get(r.order_id);
+    if (!r.partner_id || ord?.status === "closed" || ord?.status === "cancelled") continue;
     if (cancelledMap[r.order_id]?.cancelled) continue;
     const m = meta[r.id] || {};
     if (m.cancelled_by_client) continue;
     const effStatus = getEffectiveAssignStatus(r, m);
     if (effStatus !== "assigned" && effStatus !== "in_progress") continue;
-    const units = Array.isArray(r.order_items) && r.order_items.length
-      ? r.order_items.map((it) => ({
-          id: it.id,
-          work_type: it.work_type,
-          work_unit: it.work_unit,
-          requirement_type: it.requirement_type,
-        }))
-      : (Array.isArray(m.units) ? m.units : []);
+    const cl = ord?.client_id ? clientMap.get(ord.client_id) : null;
+    const units = resolveAssignmentUnits(r, m, ord, itemsByAssign, itemsByOrder);
     const summary = {
       assignment_id: r.id,
       order_id: r.order_id,
-      order_no: r.cart_requests?.order_no || null,
-      client_name: r.cart_requests?.clients?.name || r.cart_requests?.client_name || "Client",
-      client_phone: r.cart_requests?.clients?.phone || r.cart_requests?.client_phone || "",
-      location_name: r.cart_requests?.location_name || "-",
+      order_no: ord?.order_no || null,
+      client_name: cl?.name || ord?.client_name || "Client",
+      client_phone: cl?.phone || ord?.client_phone || "",
+      location_name: ord?.location_name || "-",
       work_type: r.work_type,
       status: effStatus,
       accepted: effStatus === "in_progress",
@@ -2912,46 +2999,49 @@ app.get(
     const rows = db(
       await supabase
         .from('order_assignments')
-        .select('id, order_id, work_type, status, assigned_at, created_at, cart_requests(order_no, client_name, client_phone, location_name, latitude, longitude, status, created_at, clients(name, phone)), order_items(id, work_type, work_unit, requirement_type)')
+        .select('id, order_id, work_type, partner_id, status, assigned_at, created_at')
         .eq('partner_id', req.params.uuid)
         .order('created_at', { ascending: false })
         .limit(100),
     );
-    const meta = await loadAssignmentsMeta();
+    if (!rows.length) {
+      return res.json({ success: true, data: [] });
+    }
+    const [meta, joined] = await Promise.all([
+      loadAssignmentsMeta(),
+      loadOrdersAndItemsForAssignments(rows),
+    ]);
+    const { orderMap, clientMap, itemsByAssign, itemsByOrder } = joined;
     const orderMetaMap = (meta._orders && typeof meta._orders === "object") ? meta._orders : {};
     const myUsername = String(user.username || "").trim().toLowerCase();
 
     const mapped = rows
       .filter((r) => {
         const m = meta[r.id] || {};
+        const ord = orderMap.get(r.order_id);
         if (r.status === 'cancelled' || r.status === 'unassigned') return false;
         if (orderMetaMap[r.order_id]?.cancelled || m.cancelled_by_client) return false;
-        if (r.cart_requests?.status === 'cancelled') return false;
+        if (ord?.status === 'cancelled') return false;
         if (m.target_username && myUsername && String(m.target_username).trim().toLowerCase() !== myUsername) return false;
         return true;
       })
       .map((r) => {
         const m = meta[r.id] || {};
+        const ord = orderMap.get(r.order_id);
+        const cl = ord?.client_id ? clientMap.get(ord.client_id) : null;
         const eff = getEffectiveAssignStatus(r, m);
-        const units = Array.isArray(r.order_items) && r.order_items.length
-          ? r.order_items.map((it) => ({
-              id: it.id,
-              work_type: it.work_type,
-              work_unit: it.work_unit,
-              requirement_type: it.requirement_type,
-            }))
-          : (Array.isArray(m.units) ? m.units : []);
+        const units = resolveAssignmentUnits(r, m, ord, itemsByAssign, itemsByOrder);
         return {
           id: r.id,
           contract_id: 'CTR-' + String(r.id).slice(0, 8).toUpperCase(),
           order_id: r.order_id,
-          order_no: r.cart_requests?.order_no || null,
-          order_created_at: r.cart_requests?.created_at || r.created_at,
-          client_name: r.cart_requests?.clients?.name || r.cart_requests?.client_name || "Interagood Client",
-          client_phone: eff === "in_progress" || eff === "completed" ? (r.cart_requests?.clients?.phone || r.cart_requests?.client_phone || "") : "",
-          location_name: r.cart_requests?.location_name || 'Client Site',
-          latitude: r.cart_requests?.latitude ?? null,
-          longitude: r.cart_requests?.longitude ?? null,
+          order_no: ord?.order_no || null,
+          order_created_at: ord?.created_at || r.created_at,
+          client_name: cl?.name || ord?.client_name || "Interagood Client",
+          client_phone: cl?.phone || ord?.client_phone || "",
+          location_name: ord?.location_name || 'Client Site',
+          latitude: ord?.latitude ?? null,
+          longitude: ord?.longitude ?? null,
           work_type: r.work_type,
           units,
           is_combo: !!m.is_combo || units.length > 1,
@@ -3411,7 +3501,7 @@ app.post(
     if (!assignee.username) {
       throw new HttpError(400, 'Selected Partner/Architect has no valid username.');
     }
-    if (body.partner_username && String(assignee.username).toLowerCase() !== String(body.partner_username).toLowerCase()) {
+    if (body.partner_username && String(assignee.username).trim().toLowerCase() !== String(body.partner_username).trim().toLowerCase()) {
       throw new HttpError(409, 'Username verification failed for selected Partner/Architect.');
     }
     if (!assignee.is_online) throw new HttpError(400, 'Selected professional is currently offline.');
