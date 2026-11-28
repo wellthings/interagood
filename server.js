@@ -3283,16 +3283,27 @@ app.post(
     adminFails.delete(b.phone);
     const now = new Date().toISOString();
     db(await supabase.from('admin_panel').update({ last_login_at: now, bound_at: admin.bound_at ?? now }).eq('id', admin.id));
-    const token = jwt.sign({ sub: admin.id, typ: 'admin', src: 'admin_panel' }, JWT_SECRET, { expiresIn: `${ADMIN_TOKEN_HOURS}h` });
+    const token = jwt.sign({ sub: admin.id, typ: 'admin', src: 'admin_panel', jti: crypto.randomUUID() }, JWT_SECRET, { expiresIn: `${ADMIN_TOKEN_HOURS}h` });
     res.json({ success: true, token, admin: { id: admin.id, phone: admin.phone, username: admin.phone } });
   }),
 );
 
+const revokedAdminTokens = new Map();
+const revokeAdminJti = (jti, expSec) => {
+  if (!jti) return;
+  const expMs = expSec ? Number(expSec) * 1000 : Date.now() + ADMIN_TOKEN_HOURS * 3600_000;
+  revokedAdminTokens.set(jti, expMs);
+  if (revokedAdminTokens.size > 1000) {
+    const nowMs = Date.now();
+    for (const [k, v] of revokedAdminTokens) if (v <= nowMs) revokedAdminTokens.delete(k);
+  }
+};
 const getAdmin = async (req) => {
   let payload;
   try {
     payload = jwt.verify((req.headers.authorization || '').replace(/^Bearer /, ''), JWT_SECRET);
     if (payload.typ !== 'admin') throw new Error();
+    if (payload.jti && revokedAdminTokens.has(payload.jti)) throw new Error();
   } catch {
     throw new HttpError(401, 'Login required');
   }
@@ -3308,6 +3319,21 @@ app.get(
   wrap(async (req, res) => {
     const a = await getAdmin(req);
     res.json({ success: true, admin: { id: a.id, phone: a.phone, username: a.phone || 'Admin' } });
+  }),
+);
+
+app.post(
+  '/api/admin/logout',
+  adminApiLimiter,
+  wrap(async (req, res) => {
+    const raw = (req.headers.authorization || '').replace(/^Bearer /, '') || String(req.body?.token || '');
+    if (raw) {
+      try {
+        const payload = jwt.verify(raw, JWT_SECRET, { ignoreExpiration: true });
+        if (payload?.typ === 'admin' && payload?.jti) revokeAdminJti(payload.jti, payload.exp);
+      } catch {}
+    }
+    res.json({ success: true });
   }),
 );
 
