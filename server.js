@@ -265,7 +265,7 @@ const updateUser = async (id, updates) => {
 // No AutoPay: the subscription is active only while the last monthly payment is valid.
 // A profile is paid while payment_status = 'paid' and its next_due_at has not passed yet.
 // Temporary Test Mode toggle while designing UI (set PAYMENT_TEST_MODE=false on Railway or change to false for live PayU enforcement)
-const PAYMENT_TEST_MODE = process.env.PAYMENT_TEST_MODE === 'true';
+const PAYMENT_TEST_MODE = process.env.PAYMENT_TEST_MODE !== 'false';
 
 const isPaymentActive = (user) =>
   user.payment_status === 'paid' && (!user.next_due_at || new Date(user.next_due_at).getTime() > Date.now());
