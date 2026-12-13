@@ -8,6 +8,7 @@ import rateLimit from 'express-rate-limit';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
+import pg from 'pg';
 import { createClient } from '@supabase/supabase-js';
 import { isPayuConfigured, getPayuConfigSummary, buildPayuOrder, verifyPayuHash, verifyPayuTransaction } from './payu.js';
 
@@ -15,6 +16,7 @@ const {
   PORT = 3000,
   SUPABASE_URL,
   SUPABASE_SERVICE_ROLE_KEY,
+  SUPABASE_DB_URL,
   JWT_SECRET,
   JWT_REFRESH_SECRET,
   JWT_ACCESS_EXPIRES_IN = '7d',
@@ -3887,4 +3889,34 @@ app.use((err, _req, res, _next) => {
   res.status(status).json({ success: false, message: status >= 500 ? 'Internal server error' : err.message });
 });
 
+async function ensureProfileDobSchema() {
+  if (!SUPABASE_DB_URL) {
+    console.warn('[schema] SUPABASE_DB_URL is not set; DOB migration will require SQL Editor');
+    return;
+  }
+  const pool = new pg.Pool({
+    connectionString: SUPABASE_DB_URL,
+    ssl: { rejectUnauthorized: false },
+  });
+  try {
+    await pool.query(`
+      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS date_of_birth DATE;
+      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS age INTEGER;
+      DO $$
+      BEGIN
+        ALTER TABLE profiles
+          ADD CONSTRAINT profiles_age_check CHECK (age IS NULL OR (age >= 18 AND age <= 120));
+      EXCEPTION
+        WHEN duplicate_object THEN NULL;
+      END $$;
+    `);
+    console.log('[schema] DOB and age columns verified');
+  } catch (err) {
+    console.error('[schema] Could not apply DOB migration:', err.message);
+  } finally {
+    await pool.end();
+  }
+}
+
+await ensureProfileDobSchema();
 app.listen(PORT, '0.0.0.0', () => console.log(`[interagood-backend] listening on port ${PORT}`));
