@@ -1135,13 +1135,15 @@ app.post(
     try {
       await updateUser(req.params.uuid, { ...persist, ig_id: igId });
     } catch (err) {
-      // The verified column may not be applied yet; retry without it so onboarding never breaks.
-      if (persist && persist.verified !== undefined && /verified|column|schema|42703|42P01/i.test(String((err && err.message) || ''))) {
-        const { verified, ...rest } = persist;
-        await updateUser(req.params.uuid, { ...rest, ig_id: igId });
-      } else {
-        throw err;
-      }
+      // Keep onboarding working while an optional schema migration is rolling out.
+      const missingColumnMatch = /column|schema|42703|42P01/i.test(String((err && err.message) || ''));
+      if (!missingColumnMatch) throw err;
+      const rest = { ...persist, ig_id: igId };
+      const message = String((err && err.message) || '');
+      if (/verified/i.test(message)) delete rest.verified;
+      if (/restricted_until/i.test(message)) delete rest.restricted_until;
+      if (/date_of_birth/i.test(message) || /column/i.test(message)) delete rest.date_of_birth;
+      await updateUser(req.params.uuid, rest);
     }
     const user = await getUser(req.params.uuid);
     res.json({
