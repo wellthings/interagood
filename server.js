@@ -410,7 +410,14 @@ app.get('/api/health', wrap(async (_req, res) => {
     supabase.from('admin_panel').select('username').limit(1),
     supabase.from('admin_panel').select('password').limit(1),
   ]);
-  res.json({ status: 'ok', buckets, tables, adminPanelClean: Boolean(aLegacy.error), adminPanelHasPassword: !aPass.error, payu: { ...getPayuConfigSummary(), testMode: PAYMENT_TEST_MODE } });
+  const profileColumns = {};
+  for (const column of ['date_of_birth', 'age', 'verified', 'restricted_until']) {
+    const r = await supabase.from('profiles').select(column).limit(1);
+    profileColumns[column] = r.error
+      ? { exists: false, code: r.error.code || null, message: r.error.message }
+      : { exists: true };
+  }
+  res.json({ status: 'ok', buckets, tables, profileColumns, adminPanelClean: Boolean(aLegacy.error), adminPanelHasPassword: !aPass.error, payu: { ...getPayuConfigSummary(), testMode: PAYMENT_TEST_MODE } });
 }));
 
 // ---------- auth ----------
@@ -1134,18 +1141,22 @@ app.post(
       delete data.courses_completed;
     }
     const igId = await ensureIgId(req.params.uuid);
-    try {
-      await updateUser(req.params.uuid, { ...persist, ig_id: igId });
-    } catch (err) {
-      // Keep onboarding working while an optional schema migration is rolling out.
-      const missingColumnMatch = /column|schema|42703|42P01/i.test(String((err && err.message) || ''));
-      if (!missingColumnMatch) throw err;
-      const rest = { ...persist, ig_id: igId };
-      const message = String((err && err.message) || '');
-      if (/verified/i.test(message)) delete rest.verified;
-      if (/restricted_until/i.test(message)) delete rest.restricted_until;
-      if (/date_of_birth/i.test(message) || /column/i.test(message)) delete rest.date_of_birth;
-      await updateUser(req.params.uuid, rest);
+    let rest = { ...persist, ig_id: igId };
+    for (let attempt = 0; attempt < 12; attempt++) {
+      try {
+        await updateUser(req.params.uuid, rest);
+        break;
+      } catch (err) {
+        const message = String((err && err.message) || '');
+        const missingColumnMatch = /column|schema|42703|42P01/i.test(message);
+        if (!missingColumnMatch) throw err;
+        const quoted = message.match(/['"`]([A-Za-z_][A-Za-z0-9_]*)['"`]\s+column/i);
+        const named = message.match(/(?:column|field)\s+([A-Za-z_][A-Za-z0-9_]*)/i);
+        const dotted = message.match(/profiles\.([A-Za-z_][A-Za-z0-9_]*)/i);
+        const column = (quoted && quoted[1]) || (dotted && dotted[1]) || (named && named[1]);
+        if (!column || !(column in rest)) throw err;
+        delete rest[column];
+      }
     }
     const user = await getUser(req.params.uuid);
     res.json({
