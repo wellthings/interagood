@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS users (
     banner_url TEXT,
     
     -- Partner Specific (Nullable for Supplier)
+    date_of_birth DATE,
     age INT,
     experience_years INT CHECK (experience_years >= 4 AND experience_years <= 20),
     has_toolbox BOOLEAN DEFAULT FALSE,

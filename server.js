@@ -984,9 +984,23 @@ const makeIgId = () =>
   String(100 + Math.floor(Math.random() * 900)) +
   Array.from({ length: 4 }, () => IG_ID_LETTERS[Math.floor(Math.random() * IG_ID_LETTERS.length)]).join('');
 
+const calculateAgeFromDob = (dobValue) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dobValue || '')) return null;
+  const [year, month, day] = dobValue.split('-').map(Number);
+  const dob = new Date(Date.UTC(year, month - 1, day));
+  if (dob.getUTCFullYear() !== year || dob.getUTCMonth() !== month - 1 || dob.getUTCDate() !== day) return null;
+  const today = new Date();
+  if (dob > new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()))) return null;
+  let age = today.getUTCFullYear() - year;
+  if (today.getUTCMonth() + 1 < month || (today.getUTCMonth() + 1 === month && today.getUTCDate() < day)) age--;
+  return age >= 0 && age <= 120 ? age : null;
+};
+
 const profileBase = {
   full_name: z.string().trim().min(2).max(120),
   business_name: z.string().trim().min(2).max(150),
+  date_of_birth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Enter a valid date of birth'),
+  age: z.coerce.number().int().min(18).max(120),
   address: z.string().trim().min(3).max(300),
   city: z.string().trim().min(2).max(80),
   state: z.string().trim().min(2).max(80),
@@ -1010,6 +1024,8 @@ const setupSchemas = {
   partner: z.object({
     full_name: z.string().trim().min(2).max(120),
     business_name: z.string().trim().min(2).max(150),
+    date_of_birth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Enter a valid date of birth'),
+    age: z.coerce.number().int().min(18).max(120),
     category_id: z.coerce.number().int().positive(),
     address: z.string().trim().max(300).nullish().or(z.literal('')),
     city: z.string().trim().max(80).nullish().or(z.literal('')),
@@ -1032,7 +1048,7 @@ const setupSchemas = {
     worked_with_team_before: z.boolean().optional(),
   }),
   architect: z.object({
-    ...profileBase, ...ageYears,
+    ...profileBase,
     skill_level: skillLevel.default('intermediate'),
     education: z.string().trim().max(150).nullish().or(z.literal('')),
     courses_completed: z.string().trim().max(150).nullish().or(z.literal('')),
@@ -1060,6 +1076,11 @@ app.post(
     const schema = setupSchemas[role];
     if (!schema) throw new HttpError(403, 'Unknown role');
     const data = parse(schema, req.body);
+    const calculatedAge = calculateAgeFromDob(data.date_of_birth);
+    if (calculatedAge === null) throw new HttpError(400, 'Enter a valid date of birth');
+    if (calculatedAge < 18) throw new HttpError(400, 'You must be at least 18 years old');
+    if (Number(data.age) !== calculatedAge) throw new HttpError(400, 'Age does not match date of birth');
+    data.age = calculatedAge;
     for (const key of ['profile_photo_url', 'banner_url', 'tools_photo_url', 'team_photo_url']) {
       if (key in data && !data[key]) data[key] = null;
     }
@@ -1087,6 +1108,8 @@ app.post(
       persist = {
         full_name: data.full_name,
         business_name: data.business_name,
+        date_of_birth: data.date_of_birth,
+        age: data.age,
         category_id: data.category_id ?? null,
         category_name: data.category_name ?? null,
         address: data.address || null,
@@ -1130,6 +1153,8 @@ app.post(
         ig_id: user.ig_id,
         role: user.role,
         category_name: user.category_name,
+        date_of_birth: user.date_of_birth || null,
+        age: user.age ?? null,
         skill_level: user.skill_level || null,
         has_team: !!user.has_team,
         team_members_count: user.team_members_count || 0,
