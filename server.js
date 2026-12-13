@@ -989,10 +989,19 @@ const calculateAgeFromDob = (dobValue) => {
   const [year, month, day] = dobValue.split('-').map(Number);
   const dob = new Date(Date.UTC(year, month - 1, day));
   if (dob.getUTCFullYear() !== year || dob.getUTCMonth() !== month - 1 || dob.getUTCDate() !== day) return null;
-  const today = new Date();
-  if (dob > new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()))) return null;
-  let age = today.getUTCFullYear() - year;
-  if (today.getUTCMonth() + 1 < month || (today.getUTCMonth() + 1 === month && today.getUTCDate() < day)) age--;
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date()).reduce((out, part) => {
+    if (part.type !== 'literal') out[part.type] = Number(part.value);
+    return out;
+  }, {});
+  const today = new Date(Date.UTC(parts.year, parts.month - 1, parts.day));
+  if (dob > today) return null;
+  let age = parts.year - year;
+  if (parts.month < month || (parts.month === month && parts.day < day)) age--;
   return age >= 0 && age <= 120 ? age : null;
 };
 
@@ -1000,7 +1009,6 @@ const profileBase = {
   full_name: z.string().trim().min(2).max(120),
   business_name: z.string().trim().min(2).max(150),
   date_of_birth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Enter a valid date of birth'),
-  age: z.coerce.number().int().min(18).max(120),
   address: z.string().trim().min(3).max(300),
   city: z.string().trim().min(2).max(80),
   state: z.string().trim().min(2).max(80),
@@ -1009,10 +1017,6 @@ const profileBase = {
   banner_url: z.string().url().nullish().or(z.literal('')),
   latitude: z.coerce.number().min(-90).max(90).nullish(),
   longitude: z.coerce.number().min(-180).max(180).nullish(),
-};
-const ageYears = {
-  age: z.coerce.number().int().min(18).max(65),
-  experience_years: z.coerce.number().int().min(0).max(40),
 };
 const categoryPick = { category_id: z.coerce.number().int().positive() };
 const skillLevel = z.string().trim().transform((v) => v.toLowerCase()).pipe(z.enum(['new', 'intermediate', 'experienced']));
@@ -1025,7 +1029,6 @@ const setupSchemas = {
     full_name: z.string().trim().min(2).max(120),
     business_name: z.string().trim().min(2).max(150),
     date_of_birth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Enter a valid date of birth'),
-    age: z.coerce.number().int().min(18).max(120),
     category_id: z.coerce.number().int().positive(),
     address: z.string().trim().max(300).nullish().or(z.literal('')),
     city: z.string().trim().max(80).nullish().or(z.literal('')),
@@ -1035,7 +1038,6 @@ const setupSchemas = {
     longitude: z.coerce.number().min(-180).max(180).nullish(),
     profile_photo_url: z.string().url().nullish().or(z.literal('')),
     banner_url: z.string().url().nullish().or(z.literal('')),
-    age: z.coerce.number().int().min(18).max(80).nullish(),
     experience_years: z.coerce.number().int().min(0).max(40).nullish(),
     skill_level: skillLevel.default('intermediate'),
     has_tools: z.boolean(),
@@ -1049,6 +1051,7 @@ const setupSchemas = {
   }),
   architect: z.object({
     ...profileBase,
+    experience_years: z.coerce.number().int().min(0).max(40),
     skill_level: skillLevel.default('intermediate'),
     education: z.string().trim().max(150).nullish().or(z.literal('')),
     courses_completed: z.string().trim().max(150).nullish().or(z.literal('')),
@@ -1079,7 +1082,6 @@ app.post(
     const calculatedAge = calculateAgeFromDob(data.date_of_birth);
     if (calculatedAge === null) throw new HttpError(400, 'Enter a valid date of birth');
     if (calculatedAge < 18) throw new HttpError(400, 'You must be at least 18 years old');
-    if (Number(data.age) !== calculatedAge) throw new HttpError(400, 'Age does not match date of birth');
     data.age = calculatedAge;
     for (const key of ['profile_photo_url', 'banner_url', 'tools_photo_url', 'team_photo_url']) {
       if (key in data && !data[key]) data[key] = null;
