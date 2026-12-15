@@ -2925,7 +2925,7 @@ app.get(
         .in('order_id', orderIds),
       supabase
         .from('order_items')
-        .select('id, order_id, assignment_id, work_type, work_unit, requirement_type')
+        .select('id, order_id, assignment_id, work_type, work_unit, requirement_type, estimate_description')
         .in('order_id', orderIds),
     ]);
     const allAssigns = (!assignRes.error && Array.isArray(assignRes.data)) ? assignRes.data : [];
