@@ -419,7 +419,13 @@ app.get('/api/health', wrap(async (_req, res) => {
       ? { exists: false, code: r.error.code || null, message: r.error.message }
       : { exists: true };
   }
-  res.json({ status: 'ok', buckets, tables, profileColumns, adminPanelClean: Boolean(aLegacy.error), adminPanelHasPassword: !aPass.error, payu: { ...getPayuConfigSummary(), testMode: PAYMENT_TEST_MODE } });
+  const orderItemEstimate = await supabase.from('order_items').select('estimate_description').limit(1);
+  const orderItemColumns = {
+    estimate_description: orderItemEstimate.error
+      ? { exists: false, code: orderItemEstimate.error.code || null, message: orderItemEstimate.error.message }
+      : { exists: true },
+  };
+  res.json({ status: 'ok', buckets, tables, profileColumns, orderItemColumns, adminPanelClean: Boolean(aLegacy.error), adminPanelHasPassword: !aPass.error, payu: { ...getPayuConfigSummary(), testMode: PAYMENT_TEST_MODE } });
 }));
 
 // ---------- auth ----------
