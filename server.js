@@ -419,13 +419,7 @@ app.get('/api/health', wrap(async (_req, res) => {
       ? { exists: false, code: r.error.code || null, message: r.error.message }
       : { exists: true };
   }
-  const orderItemEstimate = await supabase.from('order_items').select('estimate_description').limit(1);
-  const orderItemColumns = {
-    estimate_description: orderItemEstimate.error
-      ? { exists: false, code: orderItemEstimate.error.code || null, message: orderItemEstimate.error.message }
-      : { exists: true },
-  };
-  res.json({ status: 'ok', buckets, tables, profileColumns, orderItemColumns, adminPanelClean: Boolean(aLegacy.error), adminPanelHasPassword: !aPass.error, payu: { ...getPayuConfigSummary(), testMode: PAYMENT_TEST_MODE } });
+  res.json({ status: 'ok', buckets, tables, profileColumns, adminPanelClean: Boolean(aLegacy.error), adminPanelHasPassword: !aPass.error, payu: { ...getPayuConfigSummary(), testMode: PAYMENT_TEST_MODE } });
 }));
 
 // ---------- auth ----------
@@ -2608,7 +2602,6 @@ const cartItemSchema = z.object({
   category: z.string().trim().min(1).max(80),
   module: z.string().trim().min(1).max(80),
   mode: z.enum(['new', 'repair', 'full_interior']),
-  estimate_description: z.string().trim().max(2000).optional().default(''),
 });
 
 // Mirrors the signed-in client's current cart so the team sees exactly what is in it right now
@@ -2628,12 +2621,6 @@ const cartRequestSchema = z.object({
   latitude: z.number().min(-90).max(90).optional(),
   longitude: z.number().min(-180).max(180).optional(),
   items: z.array(cartItemSchema).min(1).max(100),
-}).superRefine((value, ctx) => {
-  value.items.forEach((item, index) => {
-    if (!item.estimate_description.trim()) {
-      ctx.addIssue({ code: 'custom', path: ['items', index, 'estimate_description'], message: 'Estimate description is required for every item' });
-    }
-  });
 });
 
 // ---------- order assignment metadata (persists unit bundles & partner acceptance cleanly across DB schemas) ----------
@@ -2840,7 +2827,6 @@ const ensureOrderItems = async (order) => {
         work_type: i.category || "Interior Work",
         work_unit: i.module || "Service",
         requirement_type: ["new", "repair", "full_interior"].includes(i.mode) ? i.mode : "new",
-        estimate_description: String(i.estimate_description || "").trim().slice(0, 2000),
       })),
     )
     .select("id, assignment_id, work_type, work_unit, requirement_type");
@@ -2889,7 +2875,6 @@ app.post(
           work_type: i.category,
           work_unit: i.module,
           requirement_type: i.mode,
-          estimate_description: i.estimate_description,
         })),
       )
     ).error;
@@ -2925,7 +2910,7 @@ app.get(
         .in('order_id', orderIds),
       supabase
         .from('order_items')
-        .select('id, order_id, assignment_id, work_type, work_unit, requirement_type, estimate_description')
+        .select('id, order_id, assignment_id, work_type, work_unit, requirement_type')
         .in('order_id', orderIds),
     ]);
     const allAssigns = (!assignRes.error && Array.isArray(assignRes.data)) ? assignRes.data : [];
@@ -3917,7 +3902,6 @@ async function ensureProfileDobSchema() {
     await pool.query(`
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS date_of_birth DATE;
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS age INTEGER;
-      ALTER TABLE order_items ADD COLUMN IF NOT EXISTS estimate_description TEXT;
       DO $$
       BEGIN
         ALTER TABLE profiles
