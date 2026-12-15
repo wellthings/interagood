@@ -2467,7 +2467,7 @@ const clientSignupSchema = z.object({
   name: z.string().trim().min(2).max(80),
   phone: phoneSchema,
   otpToken: z.string().optional(),
-  location_name: z.string().trim().min(2).max(200),
+  location_name: z.string().trim().min(2).max(500),
   latitude: z.number().min(-90).max(90).optional(),
   longitude: z.number().min(-180).max(180).optional(),
 });
@@ -2567,7 +2567,7 @@ app.patch(
     const client = await getClient(req);
     const b = parse(z.object({
       name: z.string().trim().min(2).max(80).optional(),
-      location_name: z.string().trim().min(2).max(200).optional(),
+      location_name: z.string().trim().min(2).max(500).optional(),
       latitude: z.number().min(-90).max(90).nullable().optional(),
       longitude: z.number().min(-180).max(180).nullable().optional(),
     }), req.body);
@@ -2617,7 +2617,7 @@ app.put(
 );
 
 const cartRequestSchema = z.object({
-  location_name: z.string().trim().min(2).max(200),
+  location_name: z.string().trim().min(2).max(500),
   latitude: z.number().min(-90).max(90).optional(),
   longitude: z.number().min(-180).max(180).optional(),
   items: z.array(cartItemSchema).min(1).max(100),
