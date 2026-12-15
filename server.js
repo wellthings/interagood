@@ -2598,14 +2598,16 @@ app.get(
   }),
 );
 
+const validBudgetRanges = new Set(['500-900', 'none']);
+for (let low = 900, high = 1400; high <= 30000; low = high, high += 500) {
+  validBudgetRanges.add(`${low}-${high}`);
+}
+
 const cartItemSchema = z.object({
   category: z.string().trim().min(1).max(80),
   module: z.string().trim().min(1).max(80),
   mode: z.enum(['new', 'repair', 'full_interior']),
-  expected_budget: z.union([
-    z.coerce.number().int().min(500).max(30000),
-    z.literal('').transform(() => 0),
-  ]).optional().default(0),
+  expected_budget: z.string().trim().min(1).max(30).optional().default(''),
 });
 
 // Mirrors the signed-in client's current cart so the team sees exactly what is in it right now
@@ -2627,9 +2629,8 @@ const cartRequestSchema = z.object({
   items: z.array(cartItemSchema).min(1).max(100),
 }).superRefine((value, ctx) => {
   value.items.forEach((item, index) => {
-    if (!item.expected_budget || item.expected_budget < 500 || item.expected_budget > 30000) {
-      ctx.addIssue({ code: 'custom', path: ['items', index, 'expected_budget'], message: 'Expected amount is required for every cart item' });
-    }
+    if (!item.expected_budget) ctx.addIssue({ code: 'custom', path: ['items', index, 'expected_budget'], message: 'Expected budget range is required for every cart item' });
+    if (item.expected_budget && !validBudgetRanges.has(item.expected_budget)) ctx.addIssue({ code: 'custom', path: ['items', index, 'expected_budget'], message: 'Invalid expected budget range' });
   });
 });
 
