@@ -2602,6 +2602,10 @@ const cartItemSchema = z.object({
   category: z.string().trim().min(1).max(80),
   module: z.string().trim().min(1).max(80),
   mode: z.enum(['new', 'repair', 'full_interior']),
+  expected_budget: z.union([
+    z.coerce.number().int().min(500).max(30000),
+    z.literal('').transform(() => 0),
+  ]).optional().default(0),
 });
 
 // Mirrors the signed-in client's current cart so the team sees exactly what is in it right now
@@ -2621,6 +2625,12 @@ const cartRequestSchema = z.object({
   latitude: z.number().min(-90).max(90).optional(),
   longitude: z.number().min(-180).max(180).optional(),
   items: z.array(cartItemSchema).min(1).max(100),
+}).superRefine((value, ctx) => {
+  value.items.forEach((item, index) => {
+    if (!item.expected_budget || item.expected_budget < 500 || item.expected_budget > 30000) {
+      ctx.addIssue({ code: 'custom', path: ['items', index, 'expected_budget'], message: 'Expected amount is required for every cart item' });
+    }
+  });
 });
 
 // ---------- order assignment metadata (persists unit bundles & partner acceptance cleanly across DB schemas) ----------
