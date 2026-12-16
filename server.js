@@ -2606,17 +2606,17 @@ for (let low = 900, high = 1400; high <= 30000; low = high, high += 500) {
 const cartItemSchema = z.object({
   category: z.string().trim().min(1).max(80),
   module: z.string().trim().min(1).max(80),
-  mode: z.enum(['new', 'repair', 'full_interior']),
+  mode: z.enum(['new', 'repair', 'renovation', 'full_interior']),
   expected_budget: z.string().trim().min(1).max(30).optional().default(''),
 });
 
 const quoteDetailsSchema = z.object({
   property_type: z.string().trim().min(1).max(80),
   categories: z.array(z.string().trim().min(1).max(100)).min(1).max(13),
-  work_type: z.enum(['new', 'repair']),
+  work_type: z.enum(['new', 'renovation', 'repair']),
   completion_days: z.number().int().min(1).max(3650),
   area: z.object({
-    bhk: z.number().int().min(1).max(5).nullable(),
+    bhk: z.number().int().min(1).max(20).nullable(),
     square_feet: z.number().positive().max(10_000_000).nullable(),
     length_feet: z.number().positive().max(100_000).nullable(),
     width_feet: z.number().positive().max(100_000).nullable(),
@@ -2631,6 +2631,8 @@ const quoteDetailsSchema = z.object({
   visit_schedule: z.enum(['immediate', 'scheduled']),
   visit_date: z.iso.date().nullable(),
   expected_budget: z.number().int().positive().max(1_000_000_000_000),
+  budget_unit: z.literal('lakhs').optional(),
+  alternate_contact: z.string().regex(/^\d{10}$/, 'Alternate contact must be a 10-digit mobile number').nullable().optional(),
 }).superRefine((value, ctx) => {
   if (value.visit_schedule === 'scheduled' && !value.visit_date) {
     ctx.addIssue({ code: 'custom', path: ['visit_date'], message: 'Select a site visit date' });
@@ -2868,7 +2870,7 @@ const ensureOrderItems = async (order) => {
         assignment_id: existingMap[i.category || "Interior Work"] || null,
         work_type: i.category || "Interior Work",
         work_unit: i.module || "Service",
-        requirement_type: ["new", "repair", "full_interior"].includes(i.mode) ? i.mode : "new",
+        requirement_type: ["new", "repair", "renovation", "full_interior"].includes(i.mode) ? i.mode : "new",
       })),
     )
     .select("id, assignment_id, work_type, work_unit, requirement_type");
