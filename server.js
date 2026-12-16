@@ -2610,6 +2610,36 @@ const cartItemSchema = z.object({
   expected_budget: z.string().trim().min(1).max(30).optional().default(''),
 });
 
+const quoteDetailsSchema = z.object({
+  property_type: z.string().trim().min(1).max(80),
+  categories: z.array(z.string().trim().min(1).max(100)).min(1).max(13),
+  work_type: z.enum(['new', 'repair']),
+  completion_days: z.number().int().min(1).max(3650),
+  area: z.object({
+    bhk: z.number().int().min(1).max(5).nullable(),
+    square_feet: z.number().positive().max(10_000_000).nullable(),
+    length_feet: z.number().positive().max(100_000).nullable(),
+    width_feet: z.number().positive().max(100_000).nullable(),
+  }),
+  site_location: z.object({
+    address: z.string().trim().min(3).max(220),
+    locality: z.string().trim().min(2).max(100),
+    city: z.string().trim().min(2).max(80),
+    state: z.string().trim().min(2).max(80),
+    pincode: z.string().regex(/^\d{6}$/, 'Pincode must be 6 digits'),
+  }),
+  visit_schedule: z.enum(['immediate', 'scheduled']),
+  visit_date: z.iso.date().nullable(),
+  expected_budget: z.number().int().positive().max(1_000_000_000_000),
+}).superRefine((value, ctx) => {
+  if (value.visit_schedule === 'scheduled' && !value.visit_date) {
+    ctx.addIssue({ code: 'custom', path: ['visit_date'], message: 'Select a site visit date' });
+  }
+  if (value.visit_schedule === 'immediate' && value.visit_date) {
+    ctx.addIssue({ code: 'custom', path: ['visit_date'], message: 'Immediate site visits cannot include a date' });
+  }
+});
+
 // Mirrors the signed-in client's current cart so the team sees exactly what is in it right now
 app.put(
   '/api/client/cart',
@@ -2627,6 +2657,7 @@ const cartRequestSchema = z.object({
   latitude: z.number().min(-90).max(90).optional(),
   longitude: z.number().min(-180).max(180).optional(),
   items: z.array(cartItemSchema).min(1).max(100),
+  quote_details: quoteDetailsSchema.optional(),
 }).superRefine((value, ctx) => {
   value.items.forEach((item, index) => {
     if (!item.expected_budget) ctx.addIssue({ code: 'custom', path: ['items', index, 'expected_budget'], message: 'Expected budget range is required for every cart item' });
@@ -2868,6 +2899,7 @@ app.post(
           latitude: b.latitude ?? null,
           longitude: b.longitude ?? null,
           items: b.items,
+          quote_details: b.quote_details ?? null,
         })
         .select('id, order_no')
         .single(),
@@ -2904,7 +2936,7 @@ app.get(
     const rows = db(
       await supabase
         .from('cart_requests')
-        .select('id, order_no, client_name, client_phone, location_name, items, status, created_at')
+        .select('id, order_no, client_name, client_phone, location_name, items, quote_details, status, created_at')
         .eq('client_id', client.id)
         .order('created_at', { ascending: false })
         .limit(30),
@@ -3400,7 +3432,7 @@ app.get(
       await supabase
         .from('cart_requests')
         .select(
-          'id, order_no, status, client_name, client_phone, location_name, latitude, longitude, items, created_at, clients(id, name, phone), order_assignments(id, work_type, status, partner_id, assigned_at), order_items(id, assignment_id, work_type, work_unit, requirement_type)',
+          'id, order_no, status, client_name, client_phone, location_name, latitude, longitude, items, quote_details, created_at, clients(id, name, phone), order_assignments(id, work_type, status, partner_id, assigned_at), order_items(id, assignment_id, work_type, work_unit, requirement_type)',
         )
         .order('created_at', { ascending: false })
         .limit(200),
