@@ -75,7 +75,7 @@ for (const b of [STORAGE_BUCKET, SITE_IMAGES_BUCKET, 'products', 'portfolios', '
 }
 
 const UPLOAD_TYPES = { 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/heic': 'heic', 'video/mp4': 'mp4', 'video/quicktime': 'mov', 'video/webm': 'webm', 'video/3gpp': '3gp' };
-const UPLOAD_KINDS = ['profile', 'banner', 'sample', 'tools', 'team', 'partner_sample', 'architect_post', 'supplier_product', 'product'];
+const UPLOAD_KINDS = ['profile', 'banner', 'sample', 'tools', 'team', 'partner_sample', 'architect_post', 'supplier_product', 'product', 'kyc_front', 'kyc_back', 'kyc_selfie'];
 
 const ACCESS_TTL = JWT_ACCESS_EXPIRES_IN;
 const REFRESH_TTL = JWT_REFRESH_EXPIRES_IN;
@@ -405,7 +405,7 @@ app.get('/api/health', wrap(async (_req, res) => {
     return r.error ? { exists: false, code: r.error.code || null, message: r.error.message } : { exists: true };
   };
   const tables = {};
-  for (const t of ['users', 'profiles', 'onboarding', 'dashboard', 'user_samples', 'product_listings', 'partner_categories', 'partner_repairing_services', 'supplier_categories', 'order_assignments', 'admin_panel', 'payment_transactions']) {
+  for (const t of ['users', 'profiles', 'onboarding', 'dashboard', 'user_samples', 'product_listings', 'partner_categories', 'partner_repairing_services', 'supplier_categories', 'order_assignments', 'admin_panel', 'payment_transactions', 'kyc_verifications']) {
     tables[t] = await checkTable(t);
   }
   const [aLegacy, aPass] = await Promise.all([
@@ -413,7 +413,7 @@ app.get('/api/health', wrap(async (_req, res) => {
     supabase.from('admin_panel').select('password').limit(1),
   ]);
   const profileColumns = {};
-  for (const column of ['date_of_birth', 'age', 'verified', 'restricted_until']) {
+  for (const column of ['date_of_birth', 'age', 'verified', 'restricted_until', 'reference_number', 'kyc_status', 'kyc_approved_at']) {
     const r = await supabase.from('profiles').select(column).limit(1);
     profileColumns[column] = r.error
       ? { exists: false, code: r.error.code || null, message: r.error.message }
@@ -649,8 +649,10 @@ app.post(
       throw new HttpError(401, 'Invalid credentials');
     }
     const fullUser = await getUser(user.id).catch(() => null);
+    const kycRec = await getKycRecordForUser(user.id).catch(() => null);
     const paymentActive = fullUser ? isPaymentActive(fullUser) : false;
     const effPaymentStatus = effectivePaymentStatus(fullUser);
+    const effKycStatus = (kycRec && kycRec.status) || fullUser?.kyc_status || (fullUser?.business_name && fullUser?.verified !== false ? 'approved' : null);
     res.json({
       success: true,
       uuid: user.id,
@@ -663,6 +665,9 @@ app.post(
       profile_completed: !!fullUser?.business_name,
       verified: fullUser?.verified !== undefined ? !!fullUser.verified : null,
       restricted_until: fullUser?.restricted_until || null,
+      kyc_status: effKycStatus,
+      reference_number: fullUser?.reference_number || (kycRec && kycRec.reference_number) || null,
+      kyc_request: kycRec || null,
       profile: fullUser ? { ...sanitizeUser(fullUser), payment_status: effPaymentStatus, payment_active: paymentActive } : null,
       ...signTokens(user),
     });
@@ -1599,6 +1604,9 @@ app.post(
       product: 'products',
       tools: 'user_media/tools',
       team: 'user_media/team',
+      kyc_front: 'kyc_temp/' + req.params.uuid,
+      kyc_back: 'kyc_temp/' + req.params.uuid,
+      kyc_selfie: 'kyc_temp/' + req.params.uuid,
     };
     if (['sample', 'partner_sample', 'architect_post', 'supplier_product', 'product'].includes(kind)) {
       await assertActive(req.params.uuid);
@@ -1610,10 +1618,16 @@ app.post(
       architect_post: 'products',
       supplier_product: 'products',
       product: 'products',
+      kyc_front: 'verification_docs',
+      kyc_back: 'verification_docs',
+      kyc_selfie: 'verification_docs',
     };
-    const path = `${folderMap[kind] || kind}/${req.params.uuid}-${Date.now()}.${ext}`;
+    const isKycTemp = kind.startsWith('kyc_');
+    const path = isKycTemp
+      ? (folderMap[kind] + '/' + kind + '-' + Date.now() + '.' + ext)
+      : ((folderMap[kind] || kind) + '/' + req.params.uuid + '-' + Date.now() + '.' + ext);
     let bucket = bucketMap[kind] || STORAGE_BUCKET;
-    const isPrivate = kind === 'partner_sample';
+    const isPrivate = kind === 'partner_sample' || isKycTemp;
 
     let upRes = await supabase.storage.from(bucket).upload(path, req.body, { contentType });
     if (upRes.error) {
@@ -1621,7 +1635,7 @@ app.post(
       if (!isPrivate) await supabase.storage.updateBucket(bucket, { public: true }).catch(() => {});
       upRes = await supabase.storage.from(bucket).upload(path, req.body, { contentType });
     }
-    if (upRes.error && bucket !== STORAGE_BUCKET) {
+    if (upRes.error && bucket !== STORAGE_BUCKET && !isKycTemp) {
       bucket = STORAGE_BUCKET;
       upRes = await supabase.storage.from(bucket).upload(path, req.body, { contentType });
     }
@@ -1629,12 +1643,491 @@ app.post(
       console.error('[storage]', bucket, upRes.error.message);
       throw new HttpError(500, 'Upload failed: ' + upRes.error.message);
     }
-    if (isPrivate && bucket === 'partner_samples') {
+    if (isPrivate && (bucket === 'partner_samples' || bucket === 'verification_docs')) {
       const { data, error: signErr } = await supabase.storage.from(bucket).createSignedUrl(path, 60 * 60 * 24 * 7);
-      res.status(201).json({ success: true, url: signErr ? publicUrl(path, bucket) : data.signedUrl });
+      res.status(201).json({ success: true, url: signErr ? publicUrl(path, bucket) : data.signedUrl, path, bucket });
       return;
     }
-    res.status(201).json({ success: true, url: publicUrl(path, bucket) });
+    res.status(201).json({ success: true, url: publicUrl(path, bucket), path, bucket });
+  }),
+);
+
+// ---------- Cross-device KYC Verification Queue, Temp Docs & Post-Approval Profile Activation ----------
+const KYC_BUCKET = 'verification_docs';
+const KYC_DEFAULT_MEET_URL = 'https://meet.google.com/uzz-dngy-zbp';
+const KYC_FALLBACK_PATH = 'kyc_verifications/records.json';
+
+function extractKycStoragePath(val) {
+  if (!val || typeof val !== 'string') return '';
+  if (val.startsWith('kyc_temp/')) return val;
+  const m = val.match(/verification_docs\/([^?]+)/);
+  return m && m[1] ? decodeURIComponent(m[1]) : '';
+}
+
+async function signKycDocUrl(rawUrl, storedPath) {
+  const path = storedPath || extractKycStoragePath(rawUrl);
+  if (!path) return rawUrl || '';
+  try {
+    const { data, error } = await supabase.storage.from(KYC_BUCKET).createSignedUrl(path, 60 * 60 * 2);
+    if (!error && data && data.signedUrl) return data.signedUrl;
+  } catch {}
+  return rawUrl || '';
+}
+
+async function hydrateKycRecord(rec) {
+  if (!rec) return null;
+  const [frontUrl, backUrl, selfieUrl] = await Promise.all([
+    rec.status === 'approved' ? '' : signKycDocUrl(rec.aadhaar_front_url, rec.aadhaar_front_path),
+    rec.status === 'approved' ? '' : signKycDocUrl(rec.aadhaar_back_url, rec.aadhaar_back_path),
+    rec.status === 'approved' ? '' : signKycDocUrl(rec.selfie_url, rec.selfie_path),
+  ]);
+  return {
+    ...rec,
+    uuid: rec.user_uuid || rec.uuid || '',
+    aadhaar_front_url: frontUrl,
+    aadhaar_back_url: backUrl,
+    selfie_url: selfieUrl,
+  };
+}
+
+async function deleteTempKycPhotos(rec) {
+  if (!rec) return;
+  const paths = [
+    rec.aadhaar_front_path || extractKycStoragePath(rec.aadhaar_front_url),
+    rec.aadhaar_back_path || extractKycStoragePath(rec.aadhaar_back_url),
+    rec.selfie_path || extractKycStoragePath(rec.selfie_url),
+  ].filter(Boolean);
+  if (paths.length) {
+    await supabase.storage.from(KYC_BUCKET).remove(paths).catch(() => {});
+  }
+}
+
+async function readKycFallbackMap() {
+  try {
+    const { data, error } = await supabase.storage.from(STORAGE_BUCKET).download(KYC_FALLBACK_PATH);
+    if (error || !data) return {};
+    const parsed = JSON.parse(await data.text());
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeKycFallbackRecord(rec) {
+  try {
+    const map = await readKycFallbackMap();
+    map[rec.id] = rec;
+    await supabase.storage.from(STORAGE_BUCKET).upload(KYC_FALLBACK_PATH, JSON.stringify(map), {
+      contentType: 'application/json',
+      upsert: true,
+    });
+  } catch {}
+}
+
+function isKycTableMissingError(err) {
+  return Boolean(err && /kyc_verifications|relation|42P01|schema cache/i.test(String(err.message || '')));
+}
+
+async function getKycRecordForUser(userUuid) {
+  if (!userUuid) return null;
+  const res = await supabase
+    .from('kyc_verifications')
+    .select('*')
+    .eq('user_uuid', userUuid)
+    .order('updated_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (!res.error && res.data) {
+    return hydrateKycRecord(res.data);
+  }
+  const fb = await readKycFallbackMap();
+  const hit = Object.values(fb).find((r) => r && (r.user_uuid === userUuid || r.uuid === userUuid));
+  return hit ? hydrateKycRecord(hit) : null;
+}
+
+async function getKycRecordById(id) {
+  if (!id) return null;
+  const res = await supabase.from('kyc_verifications').select('*').eq('id', id).maybeSingle();
+  if (!res.error && res.data) return res.data;
+  const fb = await readKycFallbackMap();
+  return fb[id] || null;
+}
+
+async function upsertKycRecord(rec) {
+  const cleanRow = { ...rec };
+  delete cleanRow.uuid;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const res = await supabase.from('kyc_verifications').upsert(cleanRow, { onConflict: 'id' }).select('*').maybeSingle();
+    if (!res.error) {
+      await writeKycFallbackRecord(res.data || cleanRow);
+      return hydrateKycRecord(res.data || cleanRow);
+    }
+    if (isKycTableMissingError(res.error)) {
+      const m = String(res.error.message || '').match(/['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s+column/i) ||
+                String(res.error.message || '').match(/column\s+['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/i);
+      if (m && m[1] && m[1] in cleanRow) {
+        delete cleanRow[m[1]];
+        continue;
+      }
+      await writeKycFallbackRecord(rec);
+      return hydrateKycRecord(rec);
+    }
+    throw new HttpError(500, res.error.message || 'Could not save KYC request');
+  }
+  await writeKycFallbackRecord(rec);
+  return hydrateKycRecord(rec);
+}
+
+function sortKycQueue(rows) {
+  const rank = { pending: 0, approved: 1, rejected: 2 };
+  return (rows || []).slice().sort((a, b) => {
+    const ra = rank[a.status || 'pending'] ?? 9;
+    const rb = rank[b.status || 'pending'] ?? 9;
+    if (ra !== rb) return ra - rb;
+    if ((a.status || 'pending') === 'pending') {
+      const ta = new Date(a.requested_at || 0).getTime();
+      const tb = new Date(b.requested_at || 0).getTime();
+      if (ta !== tb) return ta - tb;
+      return (Number(a.queue_no) || 0) - (Number(b.queue_no) || 0);
+    }
+    return new Date(b.reviewed_at || b.updated_at || 0).getTime() - new Date(a.reviewed_at || a.updated_at || 0).getTime();
+  });
+}
+
+async function saveApprovedKycToProfile(rec, referenceNumber) {
+  const targetUuid = rec.user_uuid || rec.uuid;
+  if (!targetUuid) throw new HttpError(400, 'Missing user_uuid on KYC record');
+  const existingUser = await getUser(targetUuid);
+  const role = existingUser.role || rec.role || 'partner';
+  const igId = existingUser.ig_id || rec.ig_id || await ensureIgId(targetUuid);
+  const now = new Date().toISOString();
+
+  let catId = rec.category_id ? Number(rec.category_id) : null;
+  let catName = rec.category_name || existingUser.category_name || null;
+  if (catId && !catName && (role === 'partner' || role === 'supplier')) {
+    const tbl = role === 'supplier' ? 'supplier_categories' : 'partner_categories';
+    const cat = await supabase.from(tbl).select('id, name').eq('id', catId).maybeSingle();
+    if (cat.data) catName = cat.data.name;
+  }
+
+  const dob = rec.date_of_birth || existingUser.date_of_birth || null;
+  const age = rec.age != null ? Number(rec.age) : (dob ? calculateAgeFromDob(dob) : existingUser.age ?? null);
+
+  // NOTE: The 3 temporary KYC photos (aadhaar_front, aadhaar_back, selfie) are NEVER saved in profiles.
+  // Only profile_photo_url and banner_url + profile details + reference_number are saved to profiles.
+  const updates = {
+    full_name: rec.full_name || existingUser.full_name || null,
+    date_of_birth: dob,
+    age,
+    business_name: rec.business_name || existingUser.business_name || null,
+    category_id: catId ?? existingUser.category_id ?? null,
+    category_name: catName,
+    skill_level: rec.skill_level || existingUser.skill_level || 'intermediate',
+    has_team: rec.has_team != null ? !!rec.has_team : !!existingUser.has_team,
+    team_members_count: rec.has_team ? (Number(rec.team_members_count) || 0) : 0,
+    address: rec.address || existingUser.address || null,
+    city: rec.city || existingUser.city || null,
+    state: rec.state || existingUser.state || null,
+    pincode: rec.pincode || existingUser.pincode || null,
+    latitude: rec.latitude != null ? Number(rec.latitude) : (existingUser.latitude ?? null),
+    longitude: rec.longitude != null ? Number(rec.longitude) : (existingUser.longitude ?? null),
+    profile_photo_url: rec.profile_photo_url || existingUser.profile_photo_url || null,
+    banner_url: rec.banner_url || existingUser.banner_url || null,
+    verified: true,
+    restricted_until: null,
+    reference_number: referenceNumber,
+    kyc_status: 'approved',
+    kyc_approved_at: now,
+    ig_id: igId,
+  };
+
+  if (role === 'architect') {
+    updates.experience_years = rec.experience_years != null ? Number(rec.experience_years) : (existingUser.experience_years ?? null);
+    updates.education = rec.courses_completed || rec.education || existingUser.education || null;
+    updates.design_software = rec.design_software || existingUser.design_software || null;
+  }
+  if (role === 'supplier') {
+    updates.shop_years = rec.shop_years != null ? Number(rec.shop_years) : (existingUser.shop_years ?? null);
+  }
+
+  let rest = { ...updates };
+  for (let attempt = 0; attempt < 12; attempt++) {
+    try {
+      await updateUser(targetUuid, rest);
+      break;
+    } catch (err) {
+      const message = String((err && err.message) || '');
+      const missingColumnMatch = /column|schema|42703|42P01/i.test(message);
+      if (!missingColumnMatch) throw err;
+      const quoted = message.match(/['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s+column/i);
+      const named = message.match(/(?:column|field)\s+([A-Za-z_][A-Za-z0-9_]*)/i);
+      const dotted = message.match(/profiles\.([A-Za-z_][A-Za-z0-9_]*)/i);
+      const column = (quoted && quoted[1]) || (dotted && dotted[1]) || (named && named[1]);
+      if (!column || !(column in rest)) throw err;
+      delete rest[column];
+    }
+  }
+  return getUser(targetUuid);
+}
+
+const kycRequestSchema = z.object({
+  full_name: z.string().trim().min(2).max(120),
+  date_of_birth: z.string().trim().max(20).nullish().or(z.literal('')),
+  age: z.coerce.number().int().min(18).max(120).nullish(),
+  business_name: z.string().trim().max(150).nullish().or(z.literal('')),
+  category_id: z.coerce.number().int().positive().nullish(),
+  category_name: z.string().trim().max(120).nullish().or(z.literal('')),
+  skill_level: z.string().trim().max(30).nullish().or(z.literal('')),
+  has_team: z.boolean().optional().default(false),
+  team_members_count: z.coerce.number().int().min(0).max(50).optional().default(0),
+  has_tools: z.boolean().optional().default(false),
+  knows_work_completely: z.boolean().optional().default(false),
+  experience_years: z.coerce.number().int().min(0).max(50).nullish(),
+  courses_completed: z.string().trim().max(120).nullish().or(z.literal('')),
+  design_software: z.string().trim().max(120).nullish().or(z.literal('')),
+  shop_years: z.coerce.number().int().min(0).max(80).nullish(),
+  address: z.string().trim().max(300).nullish().or(z.literal('')),
+  city: z.string().trim().max(80).nullish().or(z.literal('')),
+  state: z.string().trim().max(80).nullish().or(z.literal('')),
+  pincode: z.string().trim().max(10).nullish().or(z.literal('')),
+  latitude: z.coerce.number().min(-90).max(90).nullish(),
+  longitude: z.coerce.number().min(-180).max(180).nullish(),
+  profile_photo_url: z.string().trim().max(2000).nullish().or(z.literal('')),
+  banner_url: z.string().trim().max(2000).nullish().or(z.literal('')),
+  aadhaar_front_url: z.string().trim().min(5),
+  aadhaar_back_url: z.string().trim().min(5),
+  selfie_url: z.string().trim().min(5),
+  aadhaar_front_path: z.string().trim().max(400).optional().default(''),
+  aadhaar_back_path: z.string().trim().max(400).optional().default(''),
+  selfie_path: z.string().trim().max(400).optional().default(''),
+});
+
+app.post(
+  '/api/users/:uuid/kyc-request',
+  auth,
+  wrap(async (req, res) => {
+    const user = await getUser(req.params.uuid);
+    if (!['partner', 'supplier', 'architect'].includes(user.role)) {
+      throw new HttpError(403, 'KYC is only available for partner, supplier or architect accounts');
+    }
+    if (user.role === 'partner' && user.restricted_until && new Date(user.restricted_until).getTime() > Date.now()) {
+      throw new HttpError(403, 'Aapke 7 din abhi poore nahi hue hain. 7 din baad hi aap dobara apply kar sakte hain.');
+    }
+    const body = parse(kycRequestSchema, req.body);
+    const dob = body.date_of_birth || user.date_of_birth || null;
+    const calcAge = body.age != null ? body.age : (dob ? calculateAgeFromDob(dob) : null);
+    if (calcAge !== null && calcAge < 18) {
+      throw new HttpError(400, 'You must be at least 18 years old');
+    }
+    let catName = body.category_name || '';
+    if (body.category_id && !catName && (user.role === 'partner' || user.role === 'supplier')) {
+      const tbl = user.role === 'supplier' ? 'supplier_categories' : 'partner_categories';
+      const cat = await supabase.from(tbl).select('name').eq('id', body.category_id).maybeSingle();
+      if (cat.data) catName = cat.data.name;
+    }
+
+    const igId = await ensureIgId(user.id);
+    await supabase.from('onboarding').upsert({ user_id: user.id, ig_id: igId, updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
+    await supabase.from('profiles').update({ kyc_status: 'pending', updated_at: new Date().toISOString() }).eq('user_id', user.id);
+
+    const existing = await getKycRecordById('kyc_' + user.id);
+    const now = new Date().toISOString();
+    const record = {
+      id: 'kyc_' + user.id,
+      user_uuid: user.id,
+      role: user.role,
+      ig_id: igId,
+      username: user.username || '',
+      phone: user.phone || '',
+      full_name: body.full_name,
+      date_of_birth: dob,
+      age: calcAge,
+      business_name: body.business_name || '',
+      category_id: body.category_id ?? null,
+      category_name: catName,
+      skill_level: body.skill_level || 'intermediate',
+      has_team: !!body.has_team,
+      team_members_count: body.has_team ? (Number(body.team_members_count) || 0) : 0,
+      has_tools: !!body.has_tools,
+      knows_work_completely: !!body.knows_work_completely,
+      experience_years: body.experience_years ?? null,
+      courses_completed: body.courses_completed || '',
+      design_software: body.design_software || '',
+      shop_years: body.shop_years ?? null,
+      address: body.address || '',
+      city: body.city || '',
+      state: body.state || '',
+      pincode: body.pincode || '',
+      latitude: body.latitude ?? null,
+      longitude: body.longitude ?? null,
+      profile_photo_url: body.profile_photo_url || '',
+      banner_url: body.banner_url || '',
+      aadhaar_front_url: body.aadhaar_front_url,
+      aadhaar_back_url: body.aadhaar_back_url,
+      selfie_url: body.selfie_url,
+      aadhaar_front_path: body.aadhaar_front_path || extractKycStoragePath(body.aadhaar_front_url),
+      aadhaar_back_path: body.aadhaar_back_path || extractKycStoragePath(body.aadhaar_back_url),
+      selfie_path: body.selfie_path || extractKycStoragePath(body.selfie_url),
+      status: 'pending',
+      meet_url: '',
+      meet_code: '',
+      meet_created_by: '',
+      meet_created_at: null,
+      reference_number: (existing && existing.reference_number) || '',
+      notification_message: '',
+      rejection_reason: '',
+      requested_at: now,
+      reviewed_at: null,
+      updated_at: now,
+    };
+
+    const saved = await upsertKycRecord(record);
+    res.status(201).json({ success: true, data: saved });
+  }),
+);
+
+app.get(
+  '/api/users/:uuid/kyc',
+  auth,
+  wrap(async (req, res) => {
+    const rec = await getKycRecordForUser(req.params.uuid);
+    res.json({ success: true, data: rec });
+  }),
+);
+
+app.get(
+  '/api/admin/verifications',
+  adminApiLimiter,
+  wrap(async (req, res) => {
+    await getAdmin(req);
+    const dbRes = await supabase
+      .from('kyc_verifications')
+      .select('*')
+      .order('requested_at', { ascending: true })
+      .limit(300);
+    const dbRows = !dbRes.error && Array.isArray(dbRes.data) ? dbRes.data : [];
+    const fbMap = await readKycFallbackMap();
+    const merged = new Map();
+    for (const r of Object.values(fbMap)) {
+      if (r && r.id) merged.set(r.id, r);
+    }
+    for (const r of dbRows) {
+      if (r && r.id) merged.set(r.id, r);
+    }
+    const hydrated = await Promise.all(Array.from(merged.values()).map((r) => hydrateKycRecord(r)));
+    res.json({ success: true, data: sortKycQueue(hydrated) });
+  }),
+);
+
+app.patch(
+  '/api/admin/verifications/:id/meet',
+  adminApiLimiter,
+  wrap(async (req, res) => {
+    const admin = await getAdmin(req);
+    const rec = await getKycRecordById(req.params.id);
+    if (!rec) throw new HttpError(404, 'Verification request not found');
+    const body = parse(
+      z.object({
+        meet_url: z.string().trim().url().optional(),
+        meet_code: z.string().trim().max(40).optional(),
+      }),
+      req.body || {},
+    );
+    const now = new Date().toISOString();
+    const meetUrl = body.meet_url || KYC_DEFAULT_MEET_URL;
+    const codeMatch = meetUrl.match(/meet\.google\.com\/([a-z0-9-]+)/i);
+    const meetCode = body.meet_code || (codeMatch && codeMatch[1]) || 'uzz-dngy-zbp';
+    const updated = await upsertKycRecord({
+      ...rec,
+      meet_url: meetUrl,
+      meet_code: meetCode,
+      meet_created_by: admin.phone || 'Admin',
+      meet_created_at: now,
+      updated_at: now,
+    });
+    res.json({ success: true, data: updated });
+  }),
+);
+
+app.patch(
+  '/api/admin/verifications/:id',
+  adminApiLimiter,
+  wrap(async (req, res) => {
+    await getAdmin(req);
+    const rec = await getKycRecordById(req.params.id);
+    if (!rec) throw new HttpError(404, 'Verification request not found');
+    const body = parse(
+      z.object({
+        status: z.enum(['approved', 'rejected', 'pending']),
+        reference_number: z.string().trim().max(80).optional().default(''),
+        rejection_reason: z.string().trim().max(240).optional().default(''),
+      }),
+      req.body || {},
+    );
+    const now = new Date().toISOString();
+
+    if (body.status === 'approved') {
+      const refNo = String(body.reference_number || '').trim();
+      if (!refNo) {
+        throw new HttpError(400, 'Reference Number is required before approving KYC.');
+      }
+      const savedProfile = await saveApprovedKycToProfile(rec, refNo);
+      await deleteTempKycPhotos(rec);
+      const notifyMsg = 'Aapka KYC verify aur approve ho gaya hai! Reference Number: ' + refNo + '. Ab aap Onboarding & Payment complete karke apna Dashboard khol sakte hain.';
+      const updated = await upsertKycRecord({
+        ...rec,
+        status: 'approved',
+        reference_number: refNo,
+        notification_message: notifyMsg,
+        rejection_reason: '',
+        aadhaar_front_url: '',
+        aadhaar_back_url: '',
+        selfie_url: '',
+        aadhaar_front_path: '',
+        aadhaar_back_path: '',
+        selfie_path: '',
+        reviewed_at: now,
+        profile_saved_at: now,
+        updated_at: now,
+      });
+      res.json({ success: true, data: updated, profile: sanitizeUser(savedProfile) });
+      return;
+    }
+
+    if (body.status === 'rejected') {
+      const targetUuid = rec.user_uuid || rec.uuid;
+      if (targetUuid) {
+        await supabase.from('profiles').update({ kyc_status: 'rejected', updated_at: now }).eq('user_id', targetUuid);
+      }
+      const updated = await upsertKycRecord({
+        ...rec,
+        status: 'rejected',
+        rejection_reason: body.rejection_reason || 'Verification documents or video KYC rejected by Admin.',
+        meet_url: '',
+        meet_code: '',
+        notification_message: body.rejection_reason ? ('KYC Rejected: ' + body.rejection_reason) : 'Aapka KYC reject ho gaya hai. Kripya clear photos dobara submit karein.',
+        reviewed_at: now,
+        updated_at: now,
+      });
+      res.json({ success: true, data: updated });
+      return;
+    }
+
+    const targetUuid = rec.user_uuid || rec.uuid;
+    if (targetUuid) {
+      await supabase.from('profiles').update({ kyc_status: 'pending', updated_at: now }).eq('user_id', targetUuid);
+    }
+    const restored = await upsertKycRecord({
+      ...rec,
+      status: 'pending',
+      rejection_reason: '',
+      meet_url: '',
+      meet_code: '',
+      reviewed_at: null,
+      requested_at: now,
+      updated_at: now,
+    });
+    res.json({ success: true, data: restored });
   }),
 );
 
@@ -3526,10 +4019,13 @@ app.get(
     const onlyBusy = req.query.busy === 'true';
     const onlyAssignable = req.query.assignable === 'true';
     const roleFilter = req.query.role && req.query.role !== 'all' ? String(req.query.role) : null;
-    const profileCols = 'user_id, full_name, business_name, category_name, age, experience_years, shop_years, education, design_software, city, state, address, has_team, onboarding(ig_id, skill_level, payment_status, next_due_at), dashboard(is_online), users!inner(id, role, username, phone, created_at)';
-    let profilesRes = await supabase.from('profiles').select(`${profileCols}, verified`).limit(300);
-    if (profilesRes.error && /verified|column|schema|42703|42P01/i.test(String(profilesRes.error.message || ''))) {
-      profilesRes = await supabase.from('profiles').select(profileCols).limit(300);
+    const profileCols = 'user_id, full_name, business_name, category_name, age, experience_years, shop_years, education, design_software, city, state, address, has_team, profile_photo_url, banner_url, onboarding(ig_id, skill_level, payment_status, next_due_at), dashboard(is_online), users!inner(id, role, username, phone, created_at)';
+    let profilesRes = await supabase.from('profiles').select(`${profileCols}, verified, reference_number, kyc_status`).limit(300);
+    if (profilesRes.error && /verified|reference_number|kyc_status|column|schema|42703|42P01/i.test(String(profilesRes.error.message || ''))) {
+      profilesRes = await supabase.from('profiles').select(`${profileCols}, verified`).limit(300);
+      if (profilesRes.error && /verified|column|schema|42703|42P01/i.test(String(profilesRes.error.message || ''))) {
+        profilesRes = await supabase.from('profiles').select(profileCols).limit(300);
+      }
     }
     const profiles = db(profilesRes);
     const { map: busyMap } = await loadBusyAssignmentsMap();
@@ -3591,12 +4087,18 @@ app.get(
           has_tools: false,
           knows_work_completely: false,
           verified: !!p.verified,
+          reference_number: p.reference_number || null,
+          kyc_status: p.kyc_status || (p.business_name && p.verified !== false ? 'approved' : 'pending'),
+          kyc_approved: p.kyc_status === 'approved' || (!!p.verified && !!p.business_name),
+          profile_photo_url: p.profile_photo_url || null,
+          banner_url: p.banner_url || null,
           private_samples: sampleMap.get(p.user_id) || [],
           created_at: u.created_at,
         };
       })
       .filter((u) => {
         if (u.role === 'admin') return false;
+        if (!u.business_name && !u.full_name && u.kyc_status !== 'approved') return false;
         if (roleFilter && u.role !== roleFilter) return false;
         if (onlyOnline && !u.is_online) return false;
         if (onlyBusy && !u.is_busy) return false;
@@ -3941,6 +4443,9 @@ async function ensureProfileDobSchema() {
     await pool.query(`
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS date_of_birth DATE;
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS age INTEGER;
+      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS reference_number VARCHAR(80);
+      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS kyc_status VARCHAR(20) DEFAULT 'pending';
+      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS kyc_approved_at TIMESTAMPTZ;
       DO $$
       BEGIN
         ALTER TABLE profiles
@@ -3948,8 +4453,72 @@ async function ensureProfileDobSchema() {
       EXCEPTION
         WHEN duplicate_object THEN NULL;
       END $$;
+      CREATE TABLE IF NOT EXISTS kyc_verifications (
+        id TEXT PRIMARY KEY,
+        user_uuid UUID REFERENCES users(id) ON DELETE CASCADE,
+        queue_no INTEGER GENERATED BY DEFAULT AS IDENTITY,
+        role VARCHAR(20) NOT NULL CHECK (role IN ('partner', 'supplier', 'architect')),
+        ig_id VARCHAR(40),
+        username VARCHAR(60),
+        phone VARCHAR(20) NOT NULL,
+        full_name VARCHAR(120) NOT NULL,
+        date_of_birth DATE,
+        age INTEGER,
+        business_name VARCHAR(150),
+        category_id INTEGER,
+        category_name VARCHAR(120),
+        skill_level VARCHAR(30),
+        has_team BOOLEAN DEFAULT FALSE,
+        team_members_count INTEGER DEFAULT 0,
+        has_tools BOOLEAN DEFAULT FALSE,
+        knows_work_completely BOOLEAN DEFAULT FALSE,
+        experience_years INTEGER,
+        courses_completed VARCHAR(120),
+        design_software VARCHAR(120),
+        shop_years INTEGER,
+        address TEXT,
+        city VARCHAR(80),
+        state VARCHAR(80),
+        pincode VARCHAR(10),
+        latitude DOUBLE PRECISION,
+        longitude DOUBLE PRECISION,
+        profile_photo_url TEXT,
+        banner_url TEXT,
+        aadhaar_front_url TEXT DEFAULT '',
+        aadhaar_back_url TEXT DEFAULT '',
+        selfie_url TEXT DEFAULT '',
+        aadhaar_front_path TEXT DEFAULT '',
+        aadhaar_back_path TEXT DEFAULT '',
+        selfie_path TEXT DEFAULT '',
+        status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+        meet_url TEXT DEFAULT '',
+        meet_code VARCHAR(40) DEFAULT '',
+        meet_created_by VARCHAR(80) DEFAULT '',
+        meet_created_at TIMESTAMPTZ,
+        reference_number VARCHAR(80) DEFAULT '',
+        notification_message TEXT DEFAULT '',
+        rejection_reason TEXT DEFAULT '',
+        requested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        reviewed_at TIMESTAMPTZ,
+        profile_saved_at TIMESTAMPTZ,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS category_id INTEGER;
+      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;
+      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;
+      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS has_tools BOOLEAN DEFAULT FALSE;
+      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS knows_work_completely BOOLEAN DEFAULT FALSE;
+      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS aadhaar_front_path TEXT DEFAULT '';
+      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS aadhaar_back_path TEXT DEFAULT '';
+      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS selfie_path TEXT DEFAULT '';
+      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS reference_number VARCHAR(80) DEFAULT '';
+      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS notification_message TEXT DEFAULT '';
+      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS profile_saved_at TIMESTAMPTZ;
+      CREATE INDEX IF NOT EXISTS idx_kyc_verifications_status_queue ON kyc_verifications (status, requested_at ASC, queue_no ASC);
+      CREATE INDEX IF NOT EXISTS idx_kyc_verifications_user ON kyc_verifications (user_uuid, phone);
+      NOTIFY pgrst, 'reload schema';
     `);
-    console.log('[schema] DOB and age columns verified');
+    console.log('[schema] DOB, reference_number, and kyc_verifications verified');
   } catch (err) {
     console.error('[schema] Could not apply DOB migration:', err.message);
   } finally {
