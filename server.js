@@ -3342,7 +3342,7 @@ app.post(
 const adminLoginSchema = z.object({
   phone: phoneSchema,
   password: z.string().min(1).max(100),
-  otp: z.string().trim().regex(/^\d{4,8}$/, 'Enter the OTP'),
+  otp: z.string().trim().optional(),
 });
 
 app.post(
@@ -3361,12 +3361,6 @@ app.post(
 
     const passOk = await bcrypt.compare(b.password, admin.password || admin.host || DUMMY_HASH);
     if (!passOk) return reject();
-
-    const otpRes = await fast2sms('verify', { mobile: b.phone, otp: b.otp });
-    if (otpRes.status >= 500) throw new HttpError(502, 'Could not verify OTP, please try again');
-    if (!otpRes.ok) return reject();
-
-    otpSends.delete(b.phone);
     adminFails.delete(b.phone);
     const now = new Date().toISOString();
     db(await supabase.from('admin_panel').update({ last_login_at: now, bound_at: admin.bound_at ?? now }).eq('id', admin.id));
