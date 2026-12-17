@@ -106,6 +106,7 @@ app.use(express.urlencoded({ extended: false, limit: '1mb' }));
 app.use(express.raw({ type: Object.keys(UPLOAD_TYPES), limit: '50mb' }));
 app.use('/api', rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: true, legacyHeaders: false }));
 const authLimiter = rateLimit({ windowMs: 15 * 60_000, limit: 30, standardHeaders: true, legacyHeaders: false });
+const adminApiLimiter = rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: true, legacyHeaders: false });
 
 // ---------- helpers ----------
 const isMissingSchemaErr = (err) => {
@@ -3885,7 +3886,6 @@ const getAdmin = async (req) => {
   if (!row?.is_active || !row.bound_at) throw new HttpError(401, 'Login required');
   return row;
 };
-const adminApiLimiter = rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: true, legacyHeaders: false });
 
 app.get(
   '/api/admin/me',
