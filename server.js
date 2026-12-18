@@ -4536,6 +4536,8 @@ async function ensureProfileDobSchema() {
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS selfie_path TEXT DEFAULT '';
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS tools_photo_url TEXT DEFAULT '';
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS tools_photo_path TEXT DEFAULT '';
+      ALTER TABLE kyc_verifications ALTER COLUMN tools_photo_url DROP NOT NULL;
+      ALTER TABLE kyc_verifications ALTER COLUMN tools_photo_path DROP NOT NULL;
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS reference_number VARCHAR(80) DEFAULT '';
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS notification_message TEXT DEFAULT '';
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS profile_saved_at TIMESTAMPTZ;
