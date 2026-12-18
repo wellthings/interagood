@@ -75,7 +75,7 @@ for (const b of [STORAGE_BUCKET, SITE_IMAGES_BUCKET, 'products', 'portfolios', '
 }
 
 const UPLOAD_TYPES = { 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/heic': 'heic', 'video/mp4': 'mp4', 'video/quicktime': 'mov', 'video/webm': 'webm', 'video/3gpp': '3gp' };
-const UPLOAD_KINDS = ['profile', 'banner', 'sample', 'tools', 'team', 'partner_sample', 'architect_post', 'supplier_product', 'product', 'kyc_front', 'kyc_back', 'kyc_selfie'];
+const UPLOAD_KINDS = ['profile', 'banner', 'sample', 'tools', 'team', 'partner_sample', 'architect_post', 'supplier_product', 'product', 'kyc_front', 'kyc_back', 'kyc_selfie', 'kyc_toolbox'];
 
 const ACCESS_TTL = JWT_ACCESS_EXPIRES_IN;
 const REFRESH_TTL = JWT_REFRESH_EXPIRES_IN;
@@ -1614,6 +1614,7 @@ app.post(
       kyc_front: 'kyc_temp/' + req.params.uuid,
       kyc_back: 'kyc_temp/' + req.params.uuid,
       kyc_selfie: 'kyc_temp/' + req.params.uuid,
+      kyc_toolbox: 'kyc_temp/' + req.params.uuid,
     };
     if (['sample', 'partner_sample', 'architect_post', 'supplier_product', 'product'].includes(kind)) {
       await assertActive(req.params.uuid);
@@ -1628,6 +1629,7 @@ app.post(
       kyc_front: 'verification_docs',
       kyc_back: 'verification_docs',
       kyc_selfie: 'verification_docs',
+      kyc_toolbox: 'verification_docs',
     };
     const isKycTemp = kind.startsWith('kyc_');
     const path = isKycTemp
@@ -1906,9 +1908,11 @@ const kycRequestSchema = z.object({
   aadhaar_front_url: z.string().trim().min(5),
   aadhaar_back_url: z.string().trim().min(5),
   selfie_url: z.string().trim().min(5),
+  tools_photo_url: z.string().trim().max(2000).nullish().or(z.literal('')),
   aadhaar_front_path: z.string().trim().max(400).optional().default(''),
   aadhaar_back_path: z.string().trim().max(400).optional().default(''),
   selfie_path: z.string().trim().max(400).optional().default(''),
+  tools_photo_path: z.string().trim().max(400).optional().default(''),
 });
 
 app.post(
@@ -1975,9 +1979,11 @@ app.post(
       aadhaar_front_url: body.aadhaar_front_url,
       aadhaar_back_url: body.aadhaar_back_url,
       selfie_url: body.selfie_url,
+      tools_photo_url: body.tools_photo_url || '',
       aadhaar_front_path: body.aadhaar_front_path || extractKycStoragePath(body.aadhaar_front_url),
       aadhaar_back_path: body.aadhaar_back_path || extractKycStoragePath(body.aadhaar_back_url),
       selfie_path: body.selfie_path || extractKycStoragePath(body.selfie_url),
+      tools_photo_path: body.tools_photo_path || extractKycStoragePath(body.tools_photo_url),
       status: 'pending',
       meet_url: '',
       meet_code: '',
@@ -4498,9 +4504,11 @@ async function ensureProfileDobSchema() {
         aadhaar_front_url TEXT DEFAULT '',
         aadhaar_back_url TEXT DEFAULT '',
         selfie_url TEXT DEFAULT '',
+        tools_photo_url TEXT DEFAULT '',
         aadhaar_front_path TEXT DEFAULT '',
         aadhaar_back_path TEXT DEFAULT '',
         selfie_path TEXT DEFAULT '',
+        tools_photo_path TEXT DEFAULT '',
         status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
         meet_url TEXT DEFAULT '',
         meet_code VARCHAR(40) DEFAULT '',
@@ -4523,6 +4531,8 @@ async function ensureProfileDobSchema() {
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS aadhaar_front_path TEXT DEFAULT '';
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS aadhaar_back_path TEXT DEFAULT '';
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS selfie_path TEXT DEFAULT '';
+      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS tools_photo_url TEXT DEFAULT '';
+      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS tools_photo_path TEXT DEFAULT '';
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS reference_number VARCHAR(80) DEFAULT '';
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS notification_message TEXT DEFAULT '';
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS profile_saved_at TIMESTAMPTZ;

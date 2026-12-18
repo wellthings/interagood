@@ -7,3 +7,5 @@ EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
 ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS partner_type VARCHAR(20);
+ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS tools_photo_url TEXT DEFAULT '';
+ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS tools_photo_path TEXT DEFAULT '';
