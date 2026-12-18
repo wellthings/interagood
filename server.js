@@ -1685,10 +1685,11 @@ async function signKycDocUrl(rawUrl, storedPath) {
 
 async function hydrateKycRecord(rec) {
   if (!rec) return null;
-  const [frontUrl, backUrl, selfieUrl] = await Promise.all([
+  const [frontUrl, backUrl, selfieUrl, toolboxUrl] = await Promise.all([
     rec.status === 'approved' ? '' : signKycDocUrl(rec.aadhaar_front_url, rec.aadhaar_front_path),
     rec.status === 'approved' ? '' : signKycDocUrl(rec.aadhaar_back_url, rec.aadhaar_back_path),
     rec.status === 'approved' ? '' : signKycDocUrl(rec.selfie_url, rec.selfie_path),
+    rec.status === 'approved' ? '' : signKycDocUrl(rec.tools_photo_url, rec.tools_photo_path),
   ]);
   return {
     ...rec,
@@ -1696,6 +1697,7 @@ async function hydrateKycRecord(rec) {
     aadhaar_front_url: frontUrl,
     aadhaar_back_url: backUrl,
     selfie_url: selfieUrl,
+    tools_photo_url: toolboxUrl,
   };
 }
 
@@ -1705,6 +1707,7 @@ async function deleteTempKycPhotos(rec) {
     rec.aadhaar_front_path || extractKycStoragePath(rec.aadhaar_front_url),
     rec.aadhaar_back_path || extractKycStoragePath(rec.aadhaar_back_url),
     rec.selfie_path || extractKycStoragePath(rec.selfie_url),
+    rec.tools_photo_path || extractKycStoragePath(rec.tools_photo_url),
   ].filter(Boolean);
   if (paths.length) {
     await supabase.storage.from(KYC_BUCKET).remove(paths).catch(() => {});
