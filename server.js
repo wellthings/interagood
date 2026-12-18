@@ -1041,8 +1041,9 @@ const setupSchemas = {
     shop_years: z.coerce.number().int().min(0).max(100).default(0),
   }),
   partner: z.object({
+    partner_type: z.enum(['carigar', 'helper']),
     full_name: z.string().trim().min(2).max(120),
-    business_name: z.string().trim().min(2).max(150),
+    business_name: z.string().trim().min(2).max(150).optional(),
     date_of_birth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Enter a valid date of birth'),
     category_id: z.coerce.number().int().positive(),
     address: z.string().trim().max(300).nullish().or(z.literal('')),
@@ -1117,14 +1118,15 @@ app.post(
       if (until > Date.now()) {
         throw new HttpError(403, 'Aapke 7 din abhi poore nahi hue hain. 7 din baad hi aap dobara apply kar sakte hain.');
       }
-      const verified = !!data.has_tools && !!data.knows_work_completely;
+      const verified = true;
       verifiedFlag = verified;
       const restrictedUntil = verified ? null : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
       // Partners persist a lean profile row: identity, category, address + lat/lng, team, and a verified flag.
       // Heavy details (age, experience, tools/knowledge booleans, etc.) are not stored.
       persist = {
         full_name: data.full_name,
-        business_name: data.business_name,
+        business_name: data.business_name || data.full_name,
+        partner_type: data.partner_type,
         date_of_birth: data.date_of_birth,
         age: data.age,
         category_id: data.category_id ?? null,
@@ -1136,8 +1138,11 @@ app.post(
         latitude: data.latitude ?? null,
         longitude: data.longitude ?? null,
         skill_level: data.skill_level || 'intermediate',
+        experience_years: data.experience_years ?? null,
+        has_tools: !!data.has_tools,
         has_team: !!data.has_team,
         team_members_count: data.has_team ? (Number(data.team_members_count) || 0) : 0,
+        knows_work_completely: !!data.knows_work_completely,
         profile_photo_url: data.profile_photo_url || null,
         banner_url: data.banner_url || null,
         verified,
@@ -1184,6 +1189,7 @@ app.post(
         education: user.education || null,
         design_software: user.design_software || null,
         experience_years: user.experience_years ?? null,
+        partner_type: user.partner_type || null,
         address: [user.address, user.city, user.state, user.pincode].filter(Boolean).join(', '),
         profile_photo_url: user.profile_photo_url,
         banner_url: user.banner_url,
@@ -1821,6 +1827,7 @@ async function saveApprovedKycToProfile(rec, referenceNumber) {
     date_of_birth: dob,
     age,
     business_name: rec.business_name || existingUser.business_name || null,
+    partner_type: rec.partner_type || existingUser.partner_type || null,
     category_id: catId ?? existingUser.category_id ?? null,
     category_name: catName,
     skill_level: rec.skill_level || existingUser.skill_level || 'intermediate',
@@ -1872,6 +1879,7 @@ async function saveApprovedKycToProfile(rec, referenceNumber) {
 }
 
 const kycRequestSchema = z.object({
+  partner_type: z.enum(['carigar', 'helper']).nullish().or(z.literal('')),
   full_name: z.string().trim().min(2).max(120),
   date_of_birth: z.string().trim().max(20).nullish().or(z.literal('')),
   age: z.coerce.number().int().min(18).max(120).nullish(),
@@ -1944,6 +1952,7 @@ app.post(
       date_of_birth: dob,
       age: calcAge,
       business_name: body.business_name || '',
+      partner_type: body.partner_type || '',
       category_id: body.category_id ?? null,
       category_name: catName,
       skill_level: body.skill_level || 'intermediate',
@@ -4446,6 +4455,7 @@ async function ensureProfileDobSchema() {
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS reference_number VARCHAR(80);
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS kyc_status VARCHAR(20) DEFAULT 'pending';
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS kyc_approved_at TIMESTAMPTZ;
+      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS partner_type TEXT;
       DO $$
       BEGIN
         ALTER TABLE profiles
@@ -4465,6 +4475,7 @@ async function ensureProfileDobSchema() {
         date_of_birth DATE,
         age INTEGER,
         business_name VARCHAR(150),
+        partner_type VARCHAR(20),
         category_id INTEGER,
         category_name VARCHAR(120),
         skill_level VARCHAR(30),
@@ -4504,6 +4515,7 @@ async function ensureProfileDobSchema() {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS category_id INTEGER;
+      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS partner_type VARCHAR(20);
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS has_tools BOOLEAN DEFAULT FALSE;
