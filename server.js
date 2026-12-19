@@ -1752,10 +1752,21 @@ async function removeKycFallbackRecord(id) {
 }
 
 async function deleteKycRequestRecord(id) {
-  const deleted = await supabase.from('kyc_verifications').delete().eq('id', id);
-  if (deleted.error && !isKycTableMissingError(deleted.error)) {
+  const deleted = await supabase.from('kyc_verifications').delete().eq('id', id).select('id');
+  if (deleted.error && isKycTableMissingError(deleted.error)) {
+    const fallback = await readKycFallbackMap();
+    if (!Object.prototype.hasOwnProperty.call(fallback, id)) {
+      throw new HttpError(500, 'KYC request table is unavailable and no fallback request exists.');
+    }
+  } else if (deleted.error) {
     console.error('[kyc] Could not delete request row:', deleted.error.message || deleted.error);
     throw new HttpError(500, deleted.error.message || 'Could not remove verification request.');
+  }
+  if (!deleted.error && Array.isArray(deleted.data) && deleted.data.length === 0) {
+    const fallback = await readKycFallbackMap();
+    if (!Object.prototype.hasOwnProperty.call(fallback, id)) {
+      throw new HttpError(404, 'Verification request was not deleted because it no longer exists. Refresh the queue.');
+    }
   }
   try {
     await removeKycFallbackRecord(id);
@@ -1887,7 +1898,7 @@ async function saveApprovedKycToProfile(rec, referenceNumber, orderAssign) {
   if (!targetUuid) throw new HttpError(400, 'Missing user_uuid on KYC record');
   const existingUser = await getUser(targetUuid);
   const role = existingUser.role || rec.role || 'partner';
-  const igId = existingUser.ig_id || rec.ig_id || await ensureIgId(targetUuid);
+  const igId = existingUser.ig_id || rec.ig_id || null;
   const now = new Date().toISOString();
 
   let catId = rec.category_id ? Number(rec.category_id) : null;
@@ -1925,14 +1936,12 @@ async function saveApprovedKycToProfile(rec, referenceNumber, orderAssign) {
     longitude: rec.longitude != null ? Number(rec.longitude) : (existingUser.longitude ?? null),
     profile_photo_url: rec.profile_photo_url || existingUser.profile_photo_url || null,
     banner_url: rec.banner_url || existingUser.banner_url || null,
-    verified: true,
-    restricted_until: null,
     reference_number: referenceNumber,
     order_assign: orderAssign === true,
     kyc_status: 'approved',
     kyc_approved_at: now,
-    ig_id: igId,
   };
+  if (igId) updates.ig_id = igId;
 
   if (role === 'architect') {
     updates.education = rec.courses_completed || rec.education || existingUser.education || null;
@@ -1943,9 +1952,11 @@ async function saveApprovedKycToProfile(rec, referenceNumber, orderAssign) {
   }
 
   let rest = { ...updates };
+  let profileSaved = false;
   for (let attempt = 0; attempt < 12; attempt++) {
     try {
       await updateUser(targetUuid, rest);
+      profileSaved = true;
       break;
     } catch (err) {
       const message = String((err && err.message) || '');
@@ -1956,10 +1967,13 @@ async function saveApprovedKycToProfile(rec, referenceNumber, orderAssign) {
       const dotted = message.match(/profiles\.([A-Za-z_][A-Za-z0-9_]*)/i);
       const inSchemaCache = message.match(/Could not find the ['"]([A-Za-z_][A-Za-z0-9_]*)['"] column/i);
       const column = (inSchemaCache && inSchemaCache[1]) || (quoted && quoted[1]) || (dotted && dotted[1]) || (named && named[1]);
-      if (!column || !(column in rest)) throw err;
+      if (!column || !(column in rest) || ['reference_number', 'order_assign', 'kyc_status', 'kyc_approved_at'].includes(column)) {
+        throw new HttpError(500, 'Profile save failed: ' + message);
+      }
       delete rest[column];
     }
   }
+  if (!profileSaved) throw new HttpError(500, 'Profile save failed because the profiles table schema is incomplete.');
   const savedProfile = await getUser(targetUuid);
   if (typeof savedProfile.order_assign !== 'boolean') {
     throw new HttpError(500, 'The profiles.order_assign migration is required before approving KYC.');
@@ -2189,8 +2203,8 @@ app.patch(
       if (!refNo) throw new HttpError(400, 'Reference Number is required before approving KYC.');
       const orderAssign = body.order_assign === true;
       const savedProfile = await saveApprovedKycToProfile(rec, refNo, orderAssign);
-      await removeKycRequestPhotos(rec);
       await deleteKycRequestRecord(rec.id);
+      removeKycRequestPhotos(rec).catch((err) => console.error('[kyc] Approval photo cleanup failed:', err.message || err));
       const displayName = String(rec.business_name || rec.full_name || 'Dost').trim().toUpperCase();
       const notifyMsg = 'CONGRATULATIONS ' + displayName + ', INTERAGOOD MEIN AAPKA SWAGAT HAI! AB AAP INTERAGOOD FAMILY KA HISSA HAIN. TO CHALO SAATH MILKAR KAAM KARTE HAIN AUR APNI ALAG BHAROSE KI PAHCHAAN BANATE HAIN.';
       const approvedRecord = {
@@ -2218,8 +2232,8 @@ app.patch(
     }
 
     if (body.status === 'rejected') {
-      await removeKycRequestPhotos(rec);
       await deleteKycRequestRecord(rec.id);
+      removeKycRequestPhotos(rec).catch((err) => console.error('[kyc] Rejection photo cleanup failed:', err.message || err));
       res.json({ success: true, removed: true, id: rec.id });
       return;
     }
@@ -4540,7 +4554,9 @@ app.use((err, _req, res, _next) => {
   if (err.type === 'entity.parse.failed') return res.status(400).json({ success: false, message: 'Invalid JSON' });
   const status = err.status || 500;
   if (status >= 500) console.error(err);
-  res.status(status).json({ success: false, message: status >= 500 ? 'Internal server error' : err.message });
+  const isKycAction = String(_req.path || '').startsWith('/api/admin/verifications/');
+  const exposeMessage = status < 500 || isKycAction;
+  res.status(status).json({ success: false, message: exposeMessage ? err.message : 'Internal server error' });
 });
 
 async function ensureProfileDobSchema() {
