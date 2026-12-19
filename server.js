@@ -1993,6 +1993,7 @@ app.post(
       meet_created_by: '',
       meet_created_at: null,
       reference_number: (existing && existing.reference_number) || '',
+      order_assign: (existing && existing.order_assign) === true,
       notification_message: '',
       rejection_reason: '',
       requested_at: now,
@@ -2079,6 +2080,7 @@ app.patch(
       z.object({
         status: z.enum(['approved', 'rejected', 'pending']),
         reference_number: z.string().trim().max(80).optional().default(''),
+        order_assign: z.boolean().optional(),
         rejection_reason: z.string().trim().max(240).optional().default(''),
       }),
       req.body || {},
@@ -2096,6 +2098,7 @@ app.patch(
         ...rec,
         status: 'approved',
         reference_number: refNo,
+        order_assign: body.order_assign === undefined ? rec.order_assign === true : body.order_assign,
         notification_message: notifyMsg,
         rejection_reason: '',
         aadhaar_front_url: '',
@@ -4517,6 +4520,7 @@ async function ensureProfileDobSchema() {
         meet_created_by VARCHAR(80) DEFAULT '',
         meet_created_at TIMESTAMPTZ,
         reference_number VARCHAR(80) DEFAULT '',
+        order_assign BOOLEAN NOT NULL DEFAULT FALSE,
         notification_message TEXT DEFAULT '',
         rejection_reason TEXT DEFAULT '',
         requested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -4538,6 +4542,7 @@ async function ensureProfileDobSchema() {
       ALTER TABLE kyc_verifications ALTER COLUMN tools_photo_url DROP NOT NULL;
       ALTER TABLE kyc_verifications ALTER COLUMN tools_photo_path DROP NOT NULL;
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS reference_number VARCHAR(80) DEFAULT '';
+      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS order_assign BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS notification_message TEXT DEFAULT '';
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS profile_saved_at TIMESTAMPTZ;
       CREATE INDEX IF NOT EXISTS idx_kyc_verifications_status_queue ON kyc_verifications (status, requested_at ASC, queue_no ASC);
