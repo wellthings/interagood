@@ -1714,6 +1714,19 @@ async function deleteTempKycPhotos(rec) {
   }
 }
 
+async function removeRejectedKycPhotos(rec) {
+  if (!rec) return;
+  const paths = [
+    rec.aadhaar_front_path || extractKycStoragePath(rec.aadhaar_front_url),
+    rec.aadhaar_back_path || extractKycStoragePath(rec.aadhaar_back_url),
+    rec.selfie_path || extractKycStoragePath(rec.selfie_url),
+    rec.tools_photo_path || extractKycStoragePath(rec.tools_photo_url),
+  ].filter(Boolean);
+  if (!paths.length) return;
+  const { error } = await supabase.storage.from(KYC_BUCKET).remove(paths);
+  if (error) throw new HttpError(500, error.message || 'Could not remove uploaded verification photos.');
+}
+
 async function readKycFallbackMap() {
   try {
     const { data, error } = await supabase.storage.from(STORAGE_BUCKET).download(KYC_FALLBACK_PATH);
@@ -1734,6 +1747,17 @@ async function writeKycFallbackRecord(rec) {
       upsert: true,
     });
   } catch {}
+}
+
+async function removeKycFallbackRecord(id) {
+  const map = await readKycFallbackMap();
+  if (!Object.prototype.hasOwnProperty.call(map, id)) return;
+  delete map[id];
+  const { error } = await supabase.storage.from(STORAGE_BUCKET).upload(KYC_FALLBACK_PATH, JSON.stringify(map), {
+    contentType: 'application/json',
+    upsert: true,
+  });
+  if (error) throw new HttpError(500, error.message || 'Could not remove fallback verification record.');
 }
 
 function isKycTableMissingError(err) {
@@ -2036,6 +2060,25 @@ app.get(
     }
     const hydrated = await Promise.all(Array.from(merged.values()).map((r) => hydrateKycRecord(r)));
     res.json({ success: true, data: sortKycQueue(hydrated) });
+  }),
+);
+
+app.delete(
+  '/api/admin/verifications/:id',
+  adminApiLimiter,
+  wrap(async (req, res) => {
+    await getAdmin(req);
+    const rec = await getKycRecordById(req.params.id);
+    if (!rec) throw new HttpError(404, 'Verification request not found');
+    if (rec.status !== 'rejected') throw new HttpError(409, 'Only rejected verification requests can be removed.');
+
+    await removeRejectedKycPhotos(rec);
+    const deleted = await supabase.from('kyc_verifications').delete().eq('id', rec.id);
+    if (deleted.error && !isKycTableMissingError(deleted.error)) {
+      throw new HttpError(500, deleted.error.message || 'Could not remove verification request.');
+    }
+    await removeKycFallbackRecord(rec.id);
+    res.json({ success: true, id: rec.id });
   }),
 );
 
