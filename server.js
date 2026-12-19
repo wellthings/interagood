@@ -1798,17 +1798,18 @@ async function getKycRecordForUser(userUuid) {
   const hit = Object.values(fb).find((r) => r && (r.user_uuid === userUuid || r.uuid === userUuid));
   if (hit) return hydrateKycRecord(hit);
   const profile = await getUser(userUuid).catch(() => null);
-  if (!profile || (profile.kyc_status !== 'approved' && !(profile.verified && profile.business_name))) return null;
+  if (!profile || (profile.kyc_status !== 'approved' && profile.kyc_status !== 'rejected' && !(profile.verified && profile.business_name))) return null;
   return {
-    id: 'approved_' + userUuid,
+    id: (profile.kyc_status === 'rejected' ? 'rejected_' : 'approved_') + userUuid,
     user_uuid: userUuid,
     uuid: userUuid,
     role: profile.role || 'partner',
     ig_id: profile.ig_id || '',
     username: profile.username || '',
     phone: profile.phone || '',
-    status: 'approved',
+    status: profile.kyc_status === 'rejected' ? 'rejected' : 'approved',
     reference_number: profile.reference_number || '',
+    rejection_reason: profile.kyc_rejection_reason || '',
     order_assign: profile.order_assign === true,
     full_name: profile.full_name || '',
     date_of_birth: profile.date_of_birth || null,
@@ -1943,6 +1944,7 @@ async function saveApprovedKycToProfile(rec, referenceNumber, orderAssign) {
     order_assign: orderAssign === true,
     kyc_status: 'approved',
     kyc_approved_at: now,
+    kyc_rejection_reason: null,
   };
   if (igId) updates.ig_id = igId;
 
@@ -2045,7 +2047,8 @@ app.post(
 
     const igId = await ensureIgId(user.id);
     await supabase.from('onboarding').upsert({ user_id: user.id, ig_id: igId, updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
-    await supabase.from('profiles').update({ kyc_status: 'pending', updated_at: new Date().toISOString() }).eq('user_id', user.id);
+    const clearRejection = await supabase.from('profiles').update({ kyc_status: 'pending', kyc_rejection_reason: null, updated_at: new Date().toISOString() }).eq('user_id', user.id);
+    if (clearRejection.error) throw new HttpError(500, clearRejection.error.message || 'Could not reset the previous rejection notice.');
 
     const existing = await getKycRecordById('kyc_' + user.id);
     const now = new Date().toISOString();
@@ -2235,6 +2238,15 @@ app.patch(
     }
 
     if (body.status === 'rejected') {
+      const targetUuid = rec.user_uuid || rec.uuid;
+      if (targetUuid) {
+        const profileUpdate = await supabase.from('profiles').update({
+          kyc_status: 'rejected',
+          kyc_rejection_reason: body.rejection_reason || 'Documents rejected. Please re-upload clear photos and submit for verification again.',
+          updated_at: now,
+        }).eq('user_id', targetUuid);
+        if (profileUpdate.error) throw new HttpError(500, profileUpdate.error.message || 'Could not save the rejection notice to profile.');
+      }
       await deleteKycRequestRecord(rec.id);
       removeKycRequestPhotos(rec).catch((err) => console.error('[kyc] Rejection photo cleanup failed:', err.message || err));
       res.json({ success: true, removed: true, id: rec.id });
@@ -2243,7 +2255,8 @@ app.patch(
 
     const targetUuid = rec.user_uuid || rec.uuid;
     if (targetUuid) {
-      await supabase.from('profiles').update({ kyc_status: 'pending', updated_at: now }).eq('user_id', targetUuid);
+      const profileUpdate = await supabase.from('profiles').update({ kyc_status: 'pending', kyc_rejection_reason: null, updated_at: now }).eq('user_id', targetUuid);
+      if (profileUpdate.error) throw new HttpError(500, profileUpdate.error.message || 'Could not clear rejection notice.');
     }
     const restored = await upsertKycRecord({
       ...rec,
@@ -4582,6 +4595,7 @@ async function ensureProfileDobSchema() {
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS skill_level TEXT;
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS kyc_status VARCHAR(20) DEFAULT 'pending';
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS kyc_approved_at TIMESTAMPTZ;
+      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS kyc_rejection_reason TEXT;
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS partner_type TEXT;
       DO $$
       BEGIN
