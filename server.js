@@ -174,7 +174,7 @@ const db = (result) => {
   if (result.error) {
     if (result.error.code === '23505') throw new HttpError(409, 'Username, email or phone already registered');
     console.error('[supabase]', result.error);
-    throw new HttpError(500, 'Database error');
+    throw new HttpError(500, result.error.message || 'Database error');
   }
   return result.data;
 };
@@ -252,6 +252,9 @@ const updateUser = async (id, updates) => {
   const profile = Object.fromEntries(
     Object.entries(updates).filter(([k]) => !IDENTITY_COLUMNS.includes(k) && !ONBOARDING_COLUMNS.includes(k) && !DASHBOARD_COLUMNS.includes(k)),
   );
+  // Skill level is kept on onboarding for existing consumers and mirrored to
+  // profiles so the approved profile contains the complete KYC data.
+  if (Object.prototype.hasOwnProperty.call(updates, 'skill_level')) profile.skill_level = updates.skill_level;
   const rows = db(await supabase.from('users').update({ ...identity, updated_at: now }).eq('id', id).select('id'));
   if (!rows.length) throw new HttpError(404, 'User not found');
   if (Object.keys(profile).length) {
@@ -4574,6 +4577,9 @@ async function ensureProfileDobSchema() {
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS age INTEGER;
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS reference_number VARCHAR(80);
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS order_assign BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS has_tools BOOLEAN DEFAULT FALSE;
+      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS knows_work_completely BOOLEAN DEFAULT FALSE;
+      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS skill_level TEXT;
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS kyc_status VARCHAR(20) DEFAULT 'pending';
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS kyc_approved_at TIMESTAMPTZ;
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS partner_type TEXT;
