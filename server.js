@@ -1711,7 +1711,11 @@ async function removeKycRequestPhotos(rec) {
   ].filter(Boolean);
   if (!paths.length) return;
   const { error } = await supabase.storage.from(KYC_BUCKET).remove(paths);
-  if (error) throw new HttpError(500, error.message || 'Could not remove uploaded verification photos.');
+  if (error) {
+    // Cleanup is best-effort after a decision: a storage cleanup error must not
+    // leave the request actionable or make an already-saved approval look failed.
+    console.error('[kyc] Could not remove temporary verification photos:', error.message || error);
+  }
 }
 
 async function readKycFallbackMap() {
@@ -1750,9 +1754,14 @@ async function removeKycFallbackRecord(id) {
 async function deleteKycRequestRecord(id) {
   const deleted = await supabase.from('kyc_verifications').delete().eq('id', id);
   if (deleted.error && !isKycTableMissingError(deleted.error)) {
+    console.error('[kyc] Could not delete request row:', deleted.error.message || deleted.error);
     throw new HttpError(500, deleted.error.message || 'Could not remove verification request.');
   }
-  await removeKycFallbackRecord(id);
+  try {
+    await removeKycFallbackRecord(id);
+  } catch (err) {
+    console.error('[kyc] Could not remove fallback request:', err.message || err);
+  }
 }
 
 function isKycTableMissingError(err) {
@@ -1916,7 +1925,6 @@ async function saveApprovedKycToProfile(rec, referenceNumber, orderAssign) {
     longitude: rec.longitude != null ? Number(rec.longitude) : (existingUser.longitude ?? null),
     profile_photo_url: rec.profile_photo_url || existingUser.profile_photo_url || null,
     banner_url: rec.banner_url || existingUser.banner_url || null,
-    tools_photo_url: null,
     verified: true,
     restricted_until: null,
     reference_number: referenceNumber,
@@ -1941,12 +1949,13 @@ async function saveApprovedKycToProfile(rec, referenceNumber, orderAssign) {
       break;
     } catch (err) {
       const message = String((err && err.message) || '');
-      const missingColumnMatch = /column|schema|42703|42P01/i.test(message);
+      const missingColumnMatch = /column|schema|42703|42P01|PGRST204/i.test(message);
       if (!missingColumnMatch) throw err;
       const quoted = message.match(/['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s+column/i);
       const named = message.match(/(?:column|field)\s+([A-Za-z_][A-Za-z0-9_]*)/i);
       const dotted = message.match(/profiles\.([A-Za-z_][A-Za-z0-9_]*)/i);
-      const column = (quoted && quoted[1]) || (dotted && dotted[1]) || (named && named[1]);
+      const inSchemaCache = message.match(/Could not find the ['"]([A-Za-z_][A-Za-z0-9_]*)['"] column/i);
+      const column = (inSchemaCache && inSchemaCache[1]) || (quoted && quoted[1]) || (dotted && dotted[1]) || (named && named[1]);
       if (!column || !(column in rest)) throw err;
       delete rest[column];
     }
@@ -2209,10 +2218,6 @@ app.patch(
     }
 
     if (body.status === 'rejected') {
-      const targetUuid = rec.user_uuid || rec.uuid;
-      if (targetUuid) {
-        await supabase.from('profiles').update({ kyc_status: 'rejected', updated_at: now }).eq('user_id', targetUuid);
-      }
       await removeKycRequestPhotos(rec);
       await deleteKycRequestRecord(rec.id);
       res.json({ success: true, removed: true, id: rec.id });
