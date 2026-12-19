@@ -2087,12 +2087,10 @@ app.patch(
 
     if (body.status === 'approved') {
       const refNo = String(body.reference_number || '').trim();
-      if (!refNo) {
-        throw new HttpError(400, 'Reference Number is required before approving KYC.');
-      }
       const savedProfile = await saveApprovedKycToProfile(rec, refNo);
       await deleteTempKycPhotos(rec);
-      const notifyMsg = 'Aapka KYC verify aur approve ho gaya hai! Reference Number: ' + refNo + '. Ab aap Onboarding & Payment complete karke apna Dashboard khol sakte hain.';
+      const displayName = String(rec.business_name || rec.full_name || 'Dost').trim().toUpperCase();
+      const notifyMsg = 'CONGRATULATIONS ' + displayName + ', INTERAGOOD MEIN AAPKA SWAGAT HAI! AB AAP INTERAGOOD FAMILY KA HISSA HAIN. TO CHALO SAATH MILKAR KAAM KARTE HAIN AUR APNI ALAG BHAROSE KI PAHCHAAN BANATE HAIN.';
       const updated = await upsertKycRecord({
         ...rec,
         status: 'approved',
