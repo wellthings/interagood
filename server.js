@@ -2130,9 +2130,20 @@ app.get(
       .limit(300);
     const dbRows = !dbRes.error && Array.isArray(dbRes.data) ? dbRes.data : [];
     const fbMap = await readKycFallbackMap();
+    const fallbackRows = Object.values(fbMap).filter((r) => r && r.id);
+    const fallbackUsers = Array.from(new Set(fallbackRows.map((r) => r.user_uuid || r.uuid).filter(Boolean)));
+    let terminalUsers = new Set();
+    if (fallbackUsers.length) {
+      const profileStates = await supabase.from('profiles').select('user_id, kyc_status').in('user_id', fallbackUsers);
+      if (!profileStates.error && Array.isArray(profileStates.data)) {
+        terminalUsers = new Set(profileStates.data
+          .filter((p) => p.kyc_status === 'approved' || p.kyc_status === 'rejected')
+          .map((p) => p.user_id));
+      }
+    }
     const merged = new Map();
-    for (const r of Object.values(fbMap)) {
-      if (r && r.id) merged.set(r.id, r);
+    for (const r of fallbackRows) {
+      if (!terminalUsers.has(r.user_uuid || r.uuid)) merged.set(r.id, r);
     }
     for (const r of dbRows) {
       if (r && r.id) merged.set(r.id, r);
