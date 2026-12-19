@@ -414,7 +414,7 @@ app.get('/api/health', wrap(async (_req, res) => {
     supabase.from('admin_panel').select('password').limit(1),
   ]);
   const profileColumns = {};
-  for (const column of ['date_of_birth', 'age', 'verified', 'restricted_until', 'reference_number', 'kyc_status', 'kyc_approved_at']) {
+  for (const column of ['date_of_birth', 'age', 'verified', 'restricted_until', 'reference_number', 'order_assign', 'kyc_status', 'kyc_approved_at']) {
     const r = await supabase.from('profiles').select(column).limit(1);
     profileColumns[column] = r.error
       ? { exists: false, code: r.error.code || null, message: r.error.message }
@@ -1701,20 +1701,7 @@ async function hydrateKycRecord(rec) {
   };
 }
 
-async function deleteTempKycPhotos(rec) {
-  if (!rec) return;
-  const paths = [
-    rec.aadhaar_front_path || extractKycStoragePath(rec.aadhaar_front_url),
-    rec.aadhaar_back_path || extractKycStoragePath(rec.aadhaar_back_url),
-    rec.selfie_path || extractKycStoragePath(rec.selfie_url),
-    rec.tools_photo_path || extractKycStoragePath(rec.tools_photo_url),
-  ].filter(Boolean);
-  if (paths.length) {
-    await supabase.storage.from(KYC_BUCKET).remove(paths).catch(() => {});
-  }
-}
-
-async function removeRejectedKycPhotos(rec) {
+async function removeKycRequestPhotos(rec) {
   if (!rec) return;
   const paths = [
     rec.aadhaar_front_path || extractKycStoragePath(rec.aadhaar_front_url),
@@ -1760,6 +1747,14 @@ async function removeKycFallbackRecord(id) {
   if (error) throw new HttpError(500, error.message || 'Could not remove fallback verification record.');
 }
 
+async function deleteKycRequestRecord(id) {
+  const deleted = await supabase.from('kyc_verifications').delete().eq('id', id);
+  if (deleted.error && !isKycTableMissingError(deleted.error)) {
+    throw new HttpError(500, deleted.error.message || 'Could not remove verification request.');
+  }
+  await removeKycFallbackRecord(id);
+}
+
 function isKycTableMissingError(err) {
   return Boolean(err && /kyc_verifications|relation|42P01|schema cache/i.test(String(err.message || '')));
 }
@@ -1778,7 +1773,55 @@ async function getKycRecordForUser(userUuid) {
   }
   const fb = await readKycFallbackMap();
   const hit = Object.values(fb).find((r) => r && (r.user_uuid === userUuid || r.uuid === userUuid));
-  return hit ? hydrateKycRecord(hit) : null;
+  if (hit) return hydrateKycRecord(hit);
+  const profile = await getUser(userUuid).catch(() => null);
+  if (!profile || (profile.kyc_status !== 'approved' && !(profile.verified && profile.business_name))) return null;
+  return {
+    id: 'approved_' + userUuid,
+    user_uuid: userUuid,
+    uuid: userUuid,
+    role: profile.role || 'partner',
+    ig_id: profile.ig_id || '',
+    username: profile.username || '',
+    phone: profile.phone || '',
+    status: 'approved',
+    reference_number: profile.reference_number || '',
+    order_assign: profile.order_assign === true,
+    full_name: profile.full_name || '',
+    date_of_birth: profile.date_of_birth || null,
+    age: profile.age ?? null,
+    business_name: profile.business_name || '',
+    partner_type: profile.partner_type || '',
+    category_id: profile.category_id ?? null,
+    category_name: profile.category_name || '',
+    skill_level: profile.skill_level || '',
+    has_tools: profile.has_tools === true,
+    has_team: profile.has_team === true,
+    team_members_count: profile.team_members_count || 0,
+    knows_work_completely: profile.knows_work_completely === true,
+    experience_years: profile.experience_years ?? null,
+    courses_completed: profile.education || '',
+    design_software: profile.design_software || '',
+    shop_years: profile.shop_years ?? null,
+    address: profile.address || '',
+    city: profile.city || '',
+    state: profile.state || '',
+    pincode: profile.pincode || '',
+    latitude: profile.latitude ?? null,
+    longitude: profile.longitude ?? null,
+    profile_photo_url: profile.profile_photo_url || '',
+    banner_url: profile.banner_url || '',
+    aadhaar_front_url: '',
+    aadhaar_back_url: '',
+    selfie_url: '',
+    tools_photo_url: '',
+    aadhaar_front_path: '',
+    aadhaar_back_path: '',
+    selfie_path: '',
+    tools_photo_path: '',
+    requested_at: profile.kyc_approved_at || null,
+    reviewed_at: profile.kyc_approved_at || null,
+  };
 }
 
 async function getKycRecordById(id) {
@@ -1830,7 +1873,7 @@ function sortKycQueue(rows) {
   });
 }
 
-async function saveApprovedKycToProfile(rec, referenceNumber) {
+async function saveApprovedKycToProfile(rec, referenceNumber, orderAssign) {
   const targetUuid = rec.user_uuid || rec.uuid;
   if (!targetUuid) throw new HttpError(400, 'Missing user_uuid on KYC record');
   const existingUser = await getUser(targetUuid);
@@ -1849,8 +1892,7 @@ async function saveApprovedKycToProfile(rec, referenceNumber) {
   const dob = rec.date_of_birth || existingUser.date_of_birth || null;
   const age = rec.age != null ? Number(rec.age) : (dob ? calculateAgeFromDob(dob) : existingUser.age ?? null);
 
-  // NOTE: The 3 temporary KYC photos (aadhaar_front, aadhaar_back, selfie) are NEVER saved in profiles.
-  // Only profile_photo_url and banner_url + profile details + reference_number are saved to profiles.
+  // Temporary verification photos are never copied into profiles.
   const updates = {
     full_name: rec.full_name || existingUser.full_name || null,
     date_of_birth: dob,
@@ -1860,8 +1902,12 @@ async function saveApprovedKycToProfile(rec, referenceNumber) {
     category_id: catId ?? existingUser.category_id ?? null,
     category_name: catName,
     skill_level: rec.skill_level || existingUser.skill_level || 'intermediate',
+    has_tools: rec.has_tools != null ? !!rec.has_tools : !!existingUser.has_tools,
     has_team: rec.has_team != null ? !!rec.has_team : !!existingUser.has_team,
     team_members_count: rec.has_team ? (Number(rec.team_members_count) || 0) : 0,
+    knows_work_completely: rec.knows_work_completely != null ? !!rec.knows_work_completely : !!existingUser.knows_work_completely,
+    experience_years: rec.experience_years != null ? Number(rec.experience_years) : (existingUser.experience_years ?? null),
+    shop_years: rec.shop_years != null ? Number(rec.shop_years) : (existingUser.shop_years ?? null),
     address: rec.address || existingUser.address || null,
     city: rec.city || existingUser.city || null,
     state: rec.state || existingUser.state || null,
@@ -1870,21 +1916,22 @@ async function saveApprovedKycToProfile(rec, referenceNumber) {
     longitude: rec.longitude != null ? Number(rec.longitude) : (existingUser.longitude ?? null),
     profile_photo_url: rec.profile_photo_url || existingUser.profile_photo_url || null,
     banner_url: rec.banner_url || existingUser.banner_url || null,
+    tools_photo_url: null,
     verified: true,
     restricted_until: null,
     reference_number: referenceNumber,
+    order_assign: orderAssign === true,
     kyc_status: 'approved',
     kyc_approved_at: now,
     ig_id: igId,
   };
 
   if (role === 'architect') {
-    updates.experience_years = rec.experience_years != null ? Number(rec.experience_years) : (existingUser.experience_years ?? null);
     updates.education = rec.courses_completed || rec.education || existingUser.education || null;
     updates.design_software = rec.design_software || existingUser.design_software || null;
   }
-  if (role === 'supplier') {
-    updates.shop_years = rec.shop_years != null ? Number(rec.shop_years) : (existingUser.shop_years ?? null);
+  if (role === 'partner') {
+    updates.education = rec.courses_completed || rec.education || existingUser.education || null;
   }
 
   let rest = { ...updates };
@@ -1904,7 +1951,11 @@ async function saveApprovedKycToProfile(rec, referenceNumber) {
       delete rest[column];
     }
   }
-  return getUser(targetUuid);
+  const savedProfile = await getUser(targetUuid);
+  if (typeof savedProfile.order_assign !== 'boolean') {
+    throw new HttpError(500, 'The profiles.order_assign migration is required before approving KYC.');
+  }
+  return savedProfile;
 }
 
 const kycRequestSchema = z.object({
@@ -2017,7 +2068,6 @@ app.post(
       meet_created_by: '',
       meet_created_at: null,
       reference_number: (existing && existing.reference_number) || '',
-      order_assign: (existing && existing.order_assign) === true,
       notification_message: '',
       rejection_reason: '',
       requested_at: now,
@@ -2071,12 +2121,8 @@ app.delete(
     if (!rec) throw new HttpError(404, 'Verification request not found');
     if (rec.status !== 'rejected') throw new HttpError(409, 'Only rejected verification requests can be removed.');
 
-    await removeRejectedKycPhotos(rec);
-    const deleted = await supabase.from('kyc_verifications').delete().eq('id', rec.id);
-    if (deleted.error && !isKycTableMissingError(deleted.error)) {
-      throw new HttpError(500, deleted.error.message || 'Could not remove verification request.');
-    }
-    await removeKycFallbackRecord(rec.id);
+    await removeKycRequestPhotos(rec);
+    await deleteKycRequestRecord(rec.id);
     res.json({ success: true, id: rec.id });
   }),
 );
@@ -2132,28 +2178,33 @@ app.patch(
     if (body.status === 'approved') {
       const refNo = String(body.reference_number || '').trim();
       if (!refNo) throw new HttpError(400, 'Reference Number is required before approving KYC.');
-      const savedProfile = await saveApprovedKycToProfile(rec, refNo);
-      await deleteTempKycPhotos(rec);
+      const orderAssign = body.order_assign === true;
+      const savedProfile = await saveApprovedKycToProfile(rec, refNo, orderAssign);
+      await removeKycRequestPhotos(rec);
+      await deleteKycRequestRecord(rec.id);
       const displayName = String(rec.business_name || rec.full_name || 'Dost').trim().toUpperCase();
       const notifyMsg = 'CONGRATULATIONS ' + displayName + ', INTERAGOOD MEIN AAPKA SWAGAT HAI! AB AAP INTERAGOOD FAMILY KA HISSA HAIN. TO CHALO SAATH MILKAR KAAM KARTE HAIN AUR APNI ALAG BHAROSE KI PAHCHAAN BANATE HAIN.';
-      const updated = await upsertKycRecord({
+      const approvedRecord = {
         ...rec,
+        id: 'approved_' + (rec.user_uuid || rec.uuid),
         status: 'approved',
         reference_number: refNo,
-        order_assign: body.order_assign === undefined ? rec.order_assign === true : body.order_assign,
+        order_assign: orderAssign,
         notification_message: notifyMsg,
         rejection_reason: '',
         aadhaar_front_url: '',
         aadhaar_back_url: '',
         selfie_url: '',
+        tools_photo_url: '',
         aadhaar_front_path: '',
         aadhaar_back_path: '',
         selfie_path: '',
+        tools_photo_path: '',
         reviewed_at: now,
         profile_saved_at: now,
         updated_at: now,
-      });
-      res.json({ success: true, data: updated, profile: sanitizeUser(savedProfile) });
+      };
+      res.json({ success: true, removed: true, data: approvedRecord, profile: sanitizeUser(savedProfile) });
       return;
     }
 
@@ -2162,17 +2213,9 @@ app.patch(
       if (targetUuid) {
         await supabase.from('profiles').update({ kyc_status: 'rejected', updated_at: now }).eq('user_id', targetUuid);
       }
-      const updated = await upsertKycRecord({
-        ...rec,
-        status: 'rejected',
-        rejection_reason: body.rejection_reason || 'Verification documents or video KYC rejected by Admin.',
-        meet_url: '',
-        meet_code: '',
-        notification_message: body.rejection_reason ? ('KYC Rejected: ' + body.rejection_reason) : 'Aapka KYC reject ho gaya hai. Kripya clear photos dobara submit karein.',
-        reviewed_at: now,
-        updated_at: now,
-      });
-      res.json({ success: true, data: updated });
+      await removeKycRequestPhotos(rec);
+      await deleteKycRequestRecord(rec.id);
+      res.json({ success: true, removed: true, id: rec.id });
       return;
     }
 
@@ -4081,9 +4124,9 @@ app.get(
     const onlyBusy = req.query.busy === 'true';
     const onlyAssignable = req.query.assignable === 'true';
     const roleFilter = req.query.role && req.query.role !== 'all' ? String(req.query.role) : null;
-    const profileCols = 'user_id, full_name, business_name, category_name, age, experience_years, shop_years, education, design_software, city, state, address, has_team, profile_photo_url, banner_url, onboarding(ig_id, skill_level, payment_status, next_due_at), dashboard(is_online), users!inner(id, role, username, phone, created_at)';
+    const profileCols = 'user_id, full_name, business_name, category_name, age, experience_years, shop_years, education, design_software, city, state, address, partner_type, skill_level, has_tools, knows_work_completely, has_team, team_members_count, order_assign, profile_photo_url, banner_url, onboarding(ig_id, skill_level, payment_status, next_due_at), dashboard(is_online), users!inner(id, role, username, phone, created_at)';
     let profilesRes = await supabase.from('profiles').select(`${profileCols}, verified, reference_number, kyc_status`).limit(300);
-    if (profilesRes.error && /verified|reference_number|kyc_status|column|schema|42703|42P01/i.test(String(profilesRes.error.message || ''))) {
+    if (profilesRes.error && /verified|reference_number|order_assign|kyc_status|column|schema|42703|42P01/i.test(String(profilesRes.error.message || ''))) {
       profilesRes = await supabase.from('profiles').select(`${profileCols}, verified`).limit(300);
       if (profilesRes.error && /verified|column|schema|42703|42P01/i.test(String(profilesRes.error.message || ''))) {
         profilesRes = await supabase.from('profiles').select(profileCols).limit(300);
@@ -4132,7 +4175,7 @@ app.get(
           full_name: p.full_name,
           business_name: p.business_name,
           category_name: p.category_name,
-          skill_level: (p.onboarding && p.onboarding.skill_level) || 'intermediate',
+          skill_level: p.skill_level || (p.onboarding && p.onboarding.skill_level) || 'intermediate',
           age: p.age,
           experience_years: p.experience_years,
           shop_years: p.shop_years,
@@ -4145,9 +4188,12 @@ app.get(
           is_busy: isBusy,
           active_orders: activeOrders,
           payment_status: p.onboarding ? p.onboarding.payment_status : null,
+          partner_type: p.partner_type || '',
           has_team: !!p.has_team,
-          has_tools: false,
-          knows_work_completely: false,
+          team_members_count: p.team_members_count || 0,
+          has_tools: !!p.has_tools,
+          knows_work_completely: !!p.knows_work_completely,
+          order_assign: p.order_assign === true,
           verified: !!p.verified,
           reference_number: p.reference_number || null,
           kyc_status: p.kyc_status || (p.business_name && p.verified !== false ? 'approved' : 'pending'),
@@ -4506,6 +4552,7 @@ async function ensureProfileDobSchema() {
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS date_of_birth DATE;
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS age INTEGER;
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS reference_number VARCHAR(80);
+      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS order_assign BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS kyc_status VARCHAR(20) DEFAULT 'pending';
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS kyc_approved_at TIMESTAMPTZ;
       ALTER TABLE profiles ADD COLUMN IF NOT EXISTS partner_type TEXT;
@@ -4562,7 +4609,6 @@ async function ensureProfileDobSchema() {
         meet_created_by VARCHAR(80) DEFAULT '',
         meet_created_at TIMESTAMPTZ,
         reference_number VARCHAR(80) DEFAULT '',
-        order_assign BOOLEAN NOT NULL DEFAULT FALSE,
         notification_message TEXT DEFAULT '',
         rejection_reason TEXT DEFAULT '',
         requested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -4584,7 +4630,18 @@ async function ensureProfileDobSchema() {
       ALTER TABLE kyc_verifications ALTER COLUMN tools_photo_url DROP NOT NULL;
       ALTER TABLE kyc_verifications ALTER COLUMN tools_photo_path DROP NOT NULL;
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS reference_number VARCHAR(80) DEFAULT '';
-      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS order_assign BOOLEAN NOT NULL DEFAULT FALSE;
+      DO $$
+      BEGIN
+        IF EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'kyc_verifications' AND column_name = 'order_assign'
+        ) THEN
+          UPDATE profiles p SET order_assign = kv.order_assign
+            FROM kyc_verifications kv
+            WHERE kv.user_uuid = p.user_id AND kv.status = 'approved' AND kv.order_assign IS NOT NULL;
+          ALTER TABLE kyc_verifications DROP COLUMN order_assign;
+        END IF;
+      END $$;
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS notification_message TEXT DEFAULT '';
       ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS profile_saved_at TIMESTAMPTZ;
       CREATE INDEX IF NOT EXISTS idx_kyc_verifications_status_queue ON kyc_verifications (status, requested_at ASC, queue_no ASC);
