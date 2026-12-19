@@ -2087,6 +2087,7 @@ app.patch(
 
     if (body.status === 'approved') {
       const refNo = String(body.reference_number || '').trim();
+      if (!refNo) throw new HttpError(400, 'Reference Number is required before approving KYC.');
       const savedProfile = await saveApprovedKycToProfile(rec, refNo);
       await deleteTempKycPhotos(rec);
       const displayName = String(rec.business_name || rec.full_name || 'Dost').trim().toUpperCase();
