@@ -2065,7 +2065,6 @@ app.get(
 
 app.delete(
   '/api/admin/verifications/:id',
-  adminApiLimiter,
   wrap(async (req, res) => {
     await getAdmin(req);
     const rec = await getKycRecordById(req.params.id);
