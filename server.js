@@ -233,11 +233,17 @@ const ONBOARDING_COLUMNS = ['ig_id', 'skill_level', 'payment_status', 'payment_d
 const DASHBOARD_COLUMNS = ['is_online', 'daily_upload_count', 'daily_upload_reset_at'];
 
 const getUser = async (id) => {
-  const user = db(await supabase.from('users').select('*').eq('id', id).maybeSingle());
+  const [userResult, profileResult, onboardingResult, dashboardResult] = await Promise.all([
+    supabase.from('users').select('*').eq('id', id).maybeSingle(),
+    supabase.from('profiles').select('*').eq('user_id', id).maybeSingle(),
+    supabase.from('onboarding').select('*').eq('user_id', id).maybeSingle(),
+    supabase.from('dashboard').select('*').eq('user_id', id).maybeSingle(),
+  ]);
+  const user = db(userResult);
   if (!user) throw new HttpError(404, 'User not found');
-  const profile = db(await supabase.from('profiles').select('*').eq('user_id', id).maybeSingle()) || {};
-  const onboarding = db(await supabase.from('onboarding').select('*').eq('user_id', id).maybeSingle()) || {};
-  const dashboard = db(await supabase.from('dashboard').select('*').eq('user_id', id).maybeSingle()) || {};
+  const profile = db(profileResult) || {};
+  const onboarding = db(onboardingResult) || {};
+  const dashboard = db(dashboardResult) || {};
   const { user_id: _p, ...profileRest } = profile;
   const { user_id: _o, ...onboardingRest } = onboarding;
   const { user_id: _d, ...dashboardRest } = dashboard;
@@ -255,17 +261,17 @@ const updateUser = async (id, updates) => {
   // Skill level is kept on onboarding for existing consumers and mirrored to
   // profiles so the approved profile contains the complete KYC data.
   if (Object.prototype.hasOwnProperty.call(updates, 'skill_level')) profile.skill_level = updates.skill_level;
-  const rows = db(await supabase.from('users').update({ ...identity, updated_at: now }).eq('id', id).select('id'));
-  if (!rows.length) throw new HttpError(404, 'User not found');
-  if (Object.keys(profile).length) {
-    db(await supabase.from('profiles').upsert({ user_id: id, ...profile, updated_at: now }, { onConflict: 'user_id' }));
+  const writes = [];
+  if (Object.keys(identity).length) {
+    writes.push(supabase.from('users').update({ ...identity, updated_at: now }).eq('id', id).select('id').then((result) => {
+      const rows = db(result);
+      if (!rows.length) throw new HttpError(404, 'User not found');
+    }));
   }
-  if (Object.keys(onboarding).length) {
-    db(await supabase.from('onboarding').upsert({ user_id: id, ...onboarding, updated_at: now }, { onConflict: 'user_id' }));
-  }
-  if (Object.keys(dashboard).length) {
-    db(await supabase.from('dashboard').upsert({ user_id: id, ...dashboard, updated_at: now }, { onConflict: 'user_id' }));
-  }
+  if (Object.keys(profile).length) writes.push(supabase.from('profiles').upsert({ user_id: id, ...profile, updated_at: now }, { onConflict: 'user_id' }).then(db));
+  if (Object.keys(onboarding).length) writes.push(supabase.from('onboarding').upsert({ user_id: id, ...onboarding, updated_at: now }, { onConflict: 'user_id' }).then(db));
+  if (Object.keys(dashboard).length) writes.push(supabase.from('dashboard').upsert({ user_id: id, ...dashboard, updated_at: now }, { onConflict: 'user_id' }).then(db));
+  await Promise.all(writes);
 };
 
 // No AutoPay: the subscription is active only while the last monthly payment is valid.
@@ -1771,11 +1777,7 @@ async function deleteKycRequestRecord(id) {
       throw new HttpError(404, 'Verification request was not deleted because it no longer exists. Refresh the queue.');
     }
   }
-  try {
-    await removeKycFallbackRecord(id);
-  } catch (err) {
-    console.error('[kyc] Could not remove fallback request:', err.message || err);
-  }
+  return true;
 }
 
 function isKycTableMissingError(err) {
@@ -1794,12 +1796,8 @@ async function getKycRecordForUser(userUuid) {
   if (!res.error && res.data) {
     return hydrateKycRecord(res.data);
   }
-  const fb = await readKycFallbackMap();
-  const hit = Object.values(fb).find((r) => r && (r.user_uuid === userUuid || r.uuid === userUuid));
-  if (hit) return hydrateKycRecord(hit);
   const profile = await getUser(userUuid).catch(() => null);
-  if (!profile || (profile.kyc_status !== 'approved' && profile.kyc_status !== 'rejected' && !(profile.verified && profile.business_name))) return null;
-  return {
+  if (profile && (profile.kyc_status === 'approved' || profile.kyc_status === 'rejected' || (profile.verified && profile.business_name))) return {
     id: (profile.kyc_status === 'rejected' ? 'rejected_' : 'approved_') + userUuid,
     user_uuid: userUuid,
     uuid: userUuid,
@@ -1846,6 +1844,9 @@ async function getKycRecordForUser(userUuid) {
     requested_at: profile.kyc_approved_at || null,
     reviewed_at: profile.kyc_approved_at || null,
   };
+  const fb = await readKycFallbackMap();
+  const hit = Object.values(fb).find((r) => r && (r.user_uuid === userUuid || r.uuid === userUuid));
+  return hit ? hydrateKycRecord(hit) : null;
 }
 
 async function getKycRecordById(id) {
@@ -1907,12 +1908,6 @@ async function saveApprovedKycToProfile(rec, referenceNumber, orderAssign) {
 
   let catId = rec.category_id ? Number(rec.category_id) : null;
   let catName = rec.category_name || existingUser.category_name || null;
-  if (catId && !catName && (role === 'partner' || role === 'supplier')) {
-    const tbl = role === 'supplier' ? 'supplier_categories' : 'partner_categories';
-    const cat = await supabase.from(tbl).select('id, name').eq('id', catId).maybeSingle();
-    if (cat.data) catName = cat.data.name;
-  }
-
   const dob = rec.date_of_birth || existingUser.date_of_birth || null;
   const age = rec.age != null ? Number(rec.age) : (dob ? calculateAgeFromDob(dob) : existingUser.age ?? null);
 
@@ -1979,11 +1974,10 @@ async function saveApprovedKycToProfile(rec, referenceNumber, orderAssign) {
     }
   }
   if (!profileSaved) throw new HttpError(500, 'Profile save failed because the profiles table schema is incomplete.');
-  const savedProfile = await getUser(targetUuid);
-  if (typeof savedProfile.order_assign !== 'boolean') {
+  if (typeof rest.order_assign !== 'boolean') {
     throw new HttpError(500, 'The profiles.order_assign migration is required before approving KYC.');
   }
-  return savedProfile;
+  return { ...existingUser, ...rest };
 }
 
 const kycRequestSchema = z.object({
@@ -2163,6 +2157,7 @@ app.delete(
 
     await removeKycRequestPhotos(rec);
     await deleteKycRequestRecord(rec.id);
+    removeKycFallbackRecord(rec.id).catch((err) => console.error('[kyc] Rejected request fallback cleanup failed:', err.message || err));
     res.json({ success: true, id: rec.id });
   }),
 );
@@ -2221,7 +2216,6 @@ app.patch(
       const orderAssign = body.order_assign === true;
       const savedProfile = await saveApprovedKycToProfile(rec, refNo, orderAssign);
       await deleteKycRequestRecord(rec.id);
-      removeKycRequestPhotos(rec).catch((err) => console.error('[kyc] Approval photo cleanup failed:', err.message || err));
       const displayName = String(rec.business_name || rec.full_name || 'Dost').trim().toUpperCase();
       const notifyMsg = 'CONGRATULATIONS ' + displayName + ', INTERAGOOD MEIN AAPKA SWAGAT HAI! AB AAP INTERAGOOD FAMILY KA HISSA HAIN. TO CHALO SAATH MILKAR KAAM KARTE HAIN AUR APNI ALAG BHAROSE KI PAHCHAAN BANATE HAIN.';
       const approvedRecord = {
@@ -2245,6 +2239,10 @@ app.patch(
         updated_at: now,
       };
       res.json({ success: true, removed: true, data: approvedRecord, profile: sanitizeUser(savedProfile) });
+      Promise.all([
+        removeKycRequestPhotos(rec),
+        removeKycFallbackRecord(rec.id),
+      ]).catch((err) => console.error('[kyc] Approval cleanup failed:', err.message || err));
       return;
     }
 
@@ -2259,8 +2257,11 @@ app.patch(
         if (profileUpdate.error) throw new HttpError(500, profileUpdate.error.message || 'Could not save the rejection notice to profile.');
       }
       await deleteKycRequestRecord(rec.id);
-      removeKycRequestPhotos(rec).catch((err) => console.error('[kyc] Rejection photo cleanup failed:', err.message || err));
       res.json({ success: true, removed: true, id: rec.id });
+      Promise.all([
+        removeKycRequestPhotos(rec),
+        removeKycFallbackRecord(rec.id),
+      ]).catch((err) => console.error('[kyc] Rejection cleanup failed:', err.message || err));
       return;
     }
 
