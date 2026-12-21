@@ -643,6 +643,15 @@ app.post(
         .select('id, role, username')
         .single(),
     );
+    // onboarding and dashboard still reference profiles.user_id. Keep the
+    // identity-only anchor row here; approved business data stays in KYC
+    // until payment is successful.
+    const baseProfile = await supabase.from('profiles').insert({ user_id: user.id });
+    if (baseProfile.error) {
+      await supabase.from('users').delete().eq('id', user.id);
+      console.error('[supabase] registration profile anchor:', baseProfile.error.message || baseProfile.error);
+      throw new HttpError(500, 'Could not initialize your account. Please try again.');
+    }
     const results = await Promise.all([
       supabase.from('onboarding').insert({ user_id: user.id, terms_accepted: true }),
       supabase.from('dashboard').insert({ user_id: user.id }),
