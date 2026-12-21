@@ -223,7 +223,7 @@ const auth = (req, _res, next) => {
 };
 
 // Coordinates stay in the DB only and are never sent to the app
-const sanitizeUser = ({ password_hash, latitude, longitude, aadhaar_front_url, aadhaar_back_url, selfie_url, tools_photo_url, aadhaar_front_path, aadhaar_back_path, selfie_path, tools_photo_path, ...rest }) => rest;
+const sanitizeUser = ({ password_hash, latitude, longitude, verification_documents, aadhaar_front_url, aadhaar_back_url, selfie_url, tools_photo_url, aadhaar_front_path, aadhaar_back_path, selfie_path, tools_photo_path, ...rest }) => rest;
 
 // users is canonical for account and approved business data. profiles remains
 // a compatibility mirror for older joins and admin/card reads.
@@ -233,10 +233,9 @@ const BUSINESS_USER_COLUMNS = [
   'skill_level', 'has_team', 'team_members_count', 'has_tools', 'knows_work_completely', 'experience_years',
   'education', 'design_software', 'shop_years', 'address', 'city', 'state', 'pincode', 'latitude', 'longitude',
   'profile_photo_url', 'banner_url', 'reference_number', 'order_assign', 'kyc_status', 'kyc_approved_at', 'kyc_rejection_reason',
-  'aadhaar_front_url', 'aadhaar_back_url', 'selfie_url', 'tools_photo_url',
-  'aadhaar_front_path', 'aadhaar_back_path', 'selfie_path', 'tools_photo_path',
+  'verification_documents',
 ];
-const PRIVATE_KYC_COLUMNS = ['aadhaar_front_url', 'aadhaar_back_url', 'selfie_url', 'tools_photo_url', 'aadhaar_front_path', 'aadhaar_back_path', 'selfie_path', 'tools_photo_path'];
+const PRIVATE_KYC_COLUMNS = ['verification_documents'];
 
 const ONBOARDING_COLUMNS = ['ig_id', 'skill_level', 'payment_status', 'payment_due_date', 'last_paid_at', 'next_due_at', 'leads_status', 'terms_accepted'];
 const DASHBOARD_COLUMNS = ['is_online', 'daily_upload_count', 'daily_upload_reset_at'];
@@ -1988,14 +1987,12 @@ async function saveApprovedKycToUser(rec, referenceNumber, orderAssign) {
     kyc_status: 'approved',
     kyc_approved_at: now,
     kyc_rejection_reason: null,
-    aadhaar_front_url: rec.aadhaar_front_url || null,
-    aadhaar_back_url: rec.aadhaar_back_url || null,
-    selfie_url: rec.selfie_url || null,
-    tools_photo_url: rec.tools_photo_url || null,
-    aadhaar_front_path: rec.aadhaar_front_path || null,
-    aadhaar_back_path: rec.aadhaar_back_path || null,
-    selfie_path: rec.selfie_path || null,
-    tools_photo_path: rec.tools_photo_path || null,
+    verification_documents: {
+      aadhaar_front: { url: rec.aadhaar_front_url || null, path: rec.aadhaar_front_path || null },
+      aadhaar_back: { url: rec.aadhaar_back_url || null, path: rec.aadhaar_back_path || null },
+      selfie: { url: rec.selfie_url || null, path: rec.selfie_path || null },
+      tools: { url: rec.tools_photo_url || null, path: rec.tools_photo_path || null },
+    },
   };
   if (igId) updates.ig_id = igId;
 
