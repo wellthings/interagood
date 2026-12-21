@@ -30,15 +30,7 @@ ALTER TABLE users
   ADD COLUMN IF NOT EXISTS order_assign BOOLEAN,
   ADD COLUMN IF NOT EXISTS kyc_status VARCHAR(20),
   ADD COLUMN IF NOT EXISTS kyc_approved_at TIMESTAMPTZ,
-  ADD COLUMN IF NOT EXISTS kyc_rejection_reason TEXT,
-  ADD COLUMN IF NOT EXISTS aadhaar_front_url TEXT,
-  ADD COLUMN IF NOT EXISTS aadhaar_back_url TEXT,
-  ADD COLUMN IF NOT EXISTS selfie_url TEXT,
-  ADD COLUMN IF NOT EXISTS tools_photo_url TEXT,
-  ADD COLUMN IF NOT EXISTS aadhaar_front_path TEXT,
-  ADD COLUMN IF NOT EXISTS aadhaar_back_path TEXT,
-  ADD COLUMN IF NOT EXISTS selfie_path TEXT,
-  ADD COLUMN IF NOT EXISTS tools_photo_path TEXT;
+  ADD COLUMN IF NOT EXISTS kyc_rejection_reason TEXT;
 
 -- Backfill the canonical user columns for accounts that already had a profile.
 UPDATE users AS u

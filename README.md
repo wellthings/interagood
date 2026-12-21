@@ -3,7 +3,7 @@
 Node.js (Express) REST API for Interagood with a Supabase PostgreSQL database.
 
 ## Database (Supabase)
-Run the files in `supabase/migrations/` in order in the Supabase SQL Editor.
+Run the files in `supabase/migrations/` in order in the Supabase SQL Editor. For the payment-gated registration flow, apply `20261222_044_payment_gated_kyc_registration.sql` after prior migrations. Keep previously applied migration files in the repository; the newer migration supersedes their schema without rewriting database history.
 
 ## Backend (local)
 ```bash
@@ -19,7 +19,7 @@ npm run dev
 4. Generate a public domain; health check is `/health`.
 
 ## API (all under `/api`)
-Public: `GET check-availability`, `POST otp/send` (`{phone}`), `POST otp/verify` (`{phone, otp}` returns `otpToken`), `POST register` (`{role, phone, otpToken, termsAccepted: true, username, password}`; no email), `POST login`, `POST auth/refresh`, `GET categories/{partner|supplier}`, `GET age-options`.
+Public: `POST applications/start` (creates a temporary KYC application UUID), `POST applications/:id/register` (stores credentials in KYC after approval), `POST applications/:id/payments/payu/init` (payment before user creation), `GET check-availability`, `POST otp/send` (`{phone}`), `POST otp/verify` (`{phone, otp}` returns `otpToken`), `POST register` (`{role, phone, otpToken, termsAccepted: true, username, password}`; no email), `POST login`, `POST auth/refresh`, `GET categories/{partner|supplier}`, `GET age-options`.
 
 Phone OTP: set `FAST2SMS_API_KEY` and `FAST2SMS_OTP_ID` (optional `OTP_TTL_MINUTES`, default 5) and run migrations `20261031_004_phone_otp.sql` and `20261031_005_drop_phone_otps.sql`. Fast2SMS generates, delivers (WhatsApp/SMS per your panel setup) and verifies the OTP via `/dev/otp/send|resend|verify`.
 Bearer token required (token must belong to `:uuid`): `GET|DELETE users/:uuid`, `PATCH users/:uuid/{profile|business-profile|branding}`, `PATCH users/:uuid/status` and `POST users/:uuid/samples` (these two and `upload?kind=sample` need an active subscription, otherwise `402`), `POST users/:uuid/{cancel-autopay}`, `POST users/:uuid/upload?kind={profile|banner|sample}` (raw image/video body, returns public URL), `DELETE users/:uuid/samples/:sampleId`, `PUT users/:uuid/samples/:sampleId/vote` (`{vote: 1|-1|0}` like / dislike / clear, returns `{likes, dislikes, my_vote}`; `GET users/:uuid` samples include `likes`, `dislikes`, `my_vote`; needs migration `20261031_009_sample_votes.sql`).
