@@ -95,7 +95,7 @@ app.use(helmet());
 app.use(cors({ origin: CORS_ORIGIN === '*' ? true : CORS_ORIGIN.split(',') }));
 app.use(
   express.json({
-    limit: '1mb',
+    limit: '12mb',
     verify: (req, _res, buf) => {
       req.rawBody = buf;
     },
@@ -584,11 +584,21 @@ const registerSchema = z.object({
   password: z.string().min(6).max(100),
 });
 
+// Registration is only opened after an administrator approves the applicant's
+// temporary business and identity verification request.
+const approvedApplicationForPhone = async (phone) => {
+  const row = db(await supabase.from('kyc_verifications').select('*').eq('phone', phone).eq('status', 'approved').order('reviewed_at', { ascending: false }).limit(1).maybeSingle());
+  return row || null;
+};
+
 app.post(
   '/api/register',
   authLimiter,
   wrap(async (req, res) => {
     const body = parse(registerSchema, req.body);
+    const approvedApplication = await approvedApplicationForPhone(body.phone);
+    if (!approvedApplication) throw new HttpError(403, 'Your application must be approved before registration.');
+    if (approvedApplication.role !== body.role) throw new HttpError(409, 'The selected role does not match your approved application.');
     if (!body.otpToken || !body.otpToken.startsWith("test_token")) {
       try {
         const payload = jwt.verify(body.otpToken, JWT_SECRET);
@@ -625,7 +635,11 @@ app.post(
       console.error('[supabase]', profileError);
       throw new HttpError(500, 'Database error');
     }
-    res.status(201).json({ success: true, uuid: user.id, role: user.role, username: user.username, ...signTokens(user) });
+    const refNo = approvedApplication.reference_number || '';
+    const savedProfile = await saveApprovedKycToProfile({ ...approvedApplication, user_uuid: user.id, uuid: user.id, role: user.role }, refNo, false);
+    await supabase.from('onboarding').upsert({ user_id: user.id, ig_id: savedProfile.ig_id || approvedApplication.ig_id || null, terms_accepted: true }, { onConflict: 'user_id' });
+    await supabase.from('kyc_verifications').update({ user_uuid: user.id, username: user.username, updated_at: new Date().toISOString() }).eq('id', approvedApplication.id);
+    res.status(201).json({ success: true, uuid: user.id, role: user.role, username: user.username, profile: sanitizeUser(savedProfile), ...signTokens(user) });
   }),
 );
 
@@ -1981,6 +1995,8 @@ async function saveApprovedKycToProfile(rec, referenceNumber, orderAssign) {
 }
 
 const kycRequestSchema = z.object({
+  role: z.enum(['partner', 'supplier', 'architect']),
+  phone: phoneSchema,
   partner_type: z.enum(['carigar', 'helper']).nullish().or(z.literal('')),
   full_name: z.string().trim().min(2).max(120),
   date_of_birth: z.string().trim().max(20).nullish().or(z.literal('')),
@@ -2008,12 +2024,50 @@ const kycRequestSchema = z.object({
   aadhaar_front_url: z.string().trim().min(5),
   aadhaar_back_url: z.string().trim().min(5),
   selfie_url: z.string().trim().min(5),
-  tools_photo_url: z.string().trim().max(2000).nullish().or(z.literal('')),
+  tools_photo_url: z.string().trim().max(2_000_000).nullish().or(z.literal('')),
   aadhaar_front_path: z.string().trim().max(400).optional().default(''),
   aadhaar_back_path: z.string().trim().max(400).optional().default(''),
   selfie_path: z.string().trim().max(400).optional().default(''),
   tools_photo_path: z.string().trim().max(400).optional().default(''),
 });
+
+// Public pre-registration application. No users/profiles rows exist until the
+// approved applicant completes the regular signup form.
+app.post('/api/applications/verification', authLimiter, wrap(async (req, res) => {
+  const body = parse(kycRequestSchema, req.body);
+  const existingUser = db(await supabase.from('users').select('id').eq('phone', body.phone).limit(1));
+  if (existingUser.length) throw new HttpError(409, 'This phone number already has an account. Please log in.');
+  const oldApplication = db(await supabase.from('kyc_verifications').select('id, status').eq('phone', body.phone).order('updated_at', { ascending: false }).limit(1).maybeSingle());
+  if (oldApplication && oldApplication.status === 'approved') throw new HttpError(409, 'Your application is approved. Please register to continue.');
+  const dob = body.date_of_birth || null;
+  const age = body.age != null ? Number(body.age) : (dob ? calculateAgeFromDob(dob) : null);
+  if (age !== null && age < 18) throw new HttpError(400, 'You must be at least 18 years old');
+  const now = new Date().toISOString();
+  const record = {
+    ...body,
+    id: 'application_' + body.phone,
+    user_uuid: null,
+    uuid: undefined,
+    ig_id: body.ig_id || makeIgId(),
+    username: '',
+    age,
+    status: 'pending',
+    rejection_reason: '',
+    reference_number: '',
+    requested_at: now,
+    reviewed_at: null,
+    updated_at: now,
+  };
+  const saved = await upsertKycRecord(record);
+  res.status(201).json({ success: true, data: saved });
+}));
+
+app.get('/api/applications/verification/:phone', availabilityLimiter, wrap(async (req, res) => {
+  const phone = normalizePhone(req.params.phone);
+  if (!/^[6-9]\d{9}$/.test(phone)) throw new HttpError(400, 'Enter a valid phone number');
+  const row = db(await supabase.from('kyc_verifications').select('id, role, phone, status, rejection_reason, reference_number, queue_no, requested_at, reviewed_at').eq('phone', phone).order('updated_at', { ascending: false }).limit(1).maybeSingle());
+  res.json({ success: true, data: row || null });
+}));
 
 app.post(
   '/api/users/:uuid/kyc-request',
@@ -2214,13 +2268,10 @@ app.patch(
       const refNo = String(body.reference_number || '').trim();
       if (!refNo) throw new HttpError(400, 'Reference Number is required before approving KYC.');
       const orderAssign = body.order_assign === true;
-      const savedProfile = await saveApprovedKycToProfile(rec, refNo, orderAssign);
-      await deleteKycRequestRecord(rec.id);
       const displayName = String(rec.business_name || rec.full_name || 'Dost').trim().toUpperCase();
       const notifyMsg = 'CONGRATULATIONS ' + displayName + ', INTERAGOOD MEIN AAPKA SWAGAT HAI! AB AAP INTERAGOOD FAMILY KA HISSA HAIN. TO CHALO SAATH MILKAR KAAM KARTE HAIN AUR APNI ALAG BHAROSE KI PAHCHAAN BANATE HAIN.';
       const approvedRecord = {
         ...rec,
-        id: 'approved_' + (rec.user_uuid || rec.uuid),
         status: 'approved',
         reference_number: refNo,
         order_assign: orderAssign,
@@ -2235,10 +2286,11 @@ app.patch(
         selfie_path: '',
         tools_photo_path: '',
         reviewed_at: now,
-        profile_saved_at: now,
+        profile_saved_at: null,
         updated_at: now,
       };
-      res.json({ success: true, removed: true, data: approvedRecord, profile: sanitizeUser(savedProfile) });
+      await upsertKycRecord(approvedRecord);
+      res.json({ success: true, data: approvedRecord });
       Promise.all([
         removeKycRequestPhotos(rec),
         removeKycFallbackRecord(rec.id),
@@ -2255,12 +2307,25 @@ app.patch(
           updated_at: now,
         }).eq('user_id', targetUuid);
         if (profileUpdate.error) throw new HttpError(500, profileUpdate.error.message || 'Could not save the rejection notice to profile.');
+        await deleteKycRequestRecord(rec.id);
+        res.json({ success: true, removed: true, id: rec.id });
+      } else {
+        // Keep only a small status tombstone so the applicant can see the
+        // rejection message and Go to Home action. Remove all submitted data.
+        const tombstone = {
+          id: rec.id, user_uuid: null, role: rec.role, phone: rec.phone,
+          full_name: '', business_name: '', status: 'rejected',
+          rejection_reason: body.rejection_reason || 'Documents rejected. Please contact Interagood for help.',
+          aadhaar_front_url: '', aadhaar_back_url: '', selfie_url: '', tools_photo_url: '',
+          aadhaar_front_path: '', aadhaar_back_path: '', selfie_path: '', tools_photo_path: '',
+          requested_at: rec.requested_at, reviewed_at: now, updated_at: now,
+        };
+        await upsertKycRecord(tombstone);
+        res.json({ success: true, data: tombstone });
       }
-      await deleteKycRequestRecord(rec.id);
-      res.json({ success: true, removed: true, id: rec.id });
       Promise.all([
         removeKycRequestPhotos(rec),
-        removeKycFallbackRecord(rec.id),
+        ...(targetUuid ? [removeKycFallbackRecord(rec.id)] : []),
       ]).catch((err) => console.error('[kyc] Rejection cleanup failed:', err.message || err));
       return;
     }
