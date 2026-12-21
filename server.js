@@ -414,7 +414,7 @@ const activateSubscriber = async (id, reference) => {
   });
   if (application && application.status === 'approved' && !String(application.id || '').startsWith('approved_')) {
     await deleteKycRequestRecord(application.id).catch((err) => { if (err.status !== 404) throw err; });
-    await removeKycFallbackRecord(application.id);
+    removeKycFallbackRecord(application.id).catch((err) => console.error('[kyc] Paid application fallback cleanup failed:', err.message || err));
   }
 };
 
@@ -451,7 +451,14 @@ app.get('/api/health', wrap(async (_req, res) => {
       ? { exists: false, code: r.error.code || null, message: r.error.message }
       : { exists: true };
   }
-  res.json({ status: 'ok', buckets, tables, profileColumns, adminPanelClean: Boolean(aLegacy.error), adminPanelHasPassword: !aPass.error, payu: { ...getPayuConfigSummary(), testMode: PAYMENT_TEST_MODE } });
+  const userColumns = {};
+  for (const column of ['full_name', 'business_name', 'reference_number', 'order_assign', 'verification_documents']) {
+    const r = await supabase.from('users').select(column).limit(1);
+    userColumns[column] = r.error
+      ? { exists: false, code: r.error.code || null, message: r.error.message }
+      : { exists: true };
+  }
+  res.json({ status: 'ok', buckets, tables, profileColumns, userColumns, adminPanelClean: Boolean(aLegacy.error), adminPanelHasPassword: !aPass.error, payu: { ...getPayuConfigSummary(), testMode: PAYMENT_TEST_MODE } });
 }));
 
 // ---------- auth ----------
@@ -1911,7 +1918,6 @@ async function upsertKycRecord(rec) {
   for (let attempt = 0; attempt < 10; attempt++) {
     const res = await supabase.from('kyc_verifications').upsert(cleanRow, { onConflict: 'id' }).select('*').maybeSingle();
     if (!res.error) {
-      await writeKycFallbackRecord(res.data || cleanRow);
       return hydrateKycRecord(res.data || cleanRow);
     }
     if (isKycTableMissingError(res.error)) {
@@ -2016,7 +2022,7 @@ async function saveApprovedKycToUser(rec, referenceNumber, orderAssign) {
       const missingColumnMatch = /column|schema|42703|42P01|PGRST204/i.test(message);
       if (!missingColumnMatch) throw err;
       if (/users\b/i.test(message)) {
-        throw new HttpError(500, 'Apply migration 20261221_042_approved_user_data.sql before activating this account.');
+        throw new HttpError(500, 'Apply migrations 20261221_042_approved_user_data.sql and 20261221_043_single_verification_documents.sql before activating this account.');
       }
       const quoted = message.match(/['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s+column/i);
       const named = message.match(/(?:column|field)\s+([A-Za-z_][A-Za-z0-9_]*)/i);
