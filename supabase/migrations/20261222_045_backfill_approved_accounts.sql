@@ -1,0 +1,35 @@
+-- Restore approved business details for accounts reviewed before the approval writer changed.
+UPDATE public.users AS u
+SET full_name = COALESCE(p.full_name, u.full_name),
+    business_name = COALESCE(p.business_name, u.business_name),
+    date_of_birth = COALESCE(p.date_of_birth, u.date_of_birth),
+    age = COALESCE(p.age, u.age),
+    partner_type = COALESCE(p.partner_type, u.partner_type),
+    category_id = COALESCE(p.category_id, u.category_id),
+    category_name = COALESCE(p.category_name, u.category_name),
+    skill_level = COALESCE(p.skill_level, u.skill_level),
+    has_team = COALESCE(p.has_team, u.has_team),
+    team_members_count = COALESCE(p.team_members_count, u.team_members_count),
+    has_tools = COALESCE(p.has_tools, u.has_tools),
+    knows_work_completely = COALESCE(p.knows_work_completely, u.knows_work_completely),
+    experience_years = COALESCE(p.experience_years, u.experience_years),
+    education = COALESCE(p.education, u.education),
+    design_software = COALESCE(p.design_software, u.design_software),
+    shop_years = COALESCE(p.shop_years, u.shop_years),
+    address = COALESCE(p.address, u.address),
+    city = COALESCE(p.city, u.city),
+    state = COALESCE(p.state, u.state),
+    pincode = COALESCE(p.pincode, u.pincode),
+    latitude = COALESCE(p.latitude, u.latitude),
+    longitude = COALESCE(p.longitude, u.longitude),
+    profile_photo_url = COALESCE(p.profile_photo_url, u.profile_photo_url),
+    banner_url = COALESCE(p.banner_url, u.banner_url),
+    reference_number = COALESCE(p.reference_number, u.reference_number),
+    order_assign = COALESCE(p.order_assign, u.order_assign),
+    kyc_status = COALESCE(p.kyc_status, u.kyc_status),
+    kyc_approved_at = COALESCE(p.kyc_approved_at, u.kyc_approved_at),
+    kyc_rejection_reason = COALESCE(p.kyc_rejection_reason, u.kyc_rejection_reason),
+    verified = TRUE
+FROM public.profiles AS p
+WHERE p.user_id = u.id AND p.kyc_status = 'approved'
+  AND (u.kyc_approved_at IS NULL OR p.kyc_approved_at >= u.kyc_approved_at);

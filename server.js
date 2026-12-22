@@ -1991,6 +1991,10 @@ async function saveApprovedKycToProfile(rec, referenceNumber, orderAssign) {
   if (typeof rest.order_assign !== 'boolean') {
     throw new HttpError(500, 'The profiles.order_assign migration is required before approving KYC.');
   }
+  // The approval payload above expressly lists business fields. ig_id belongs to onboarding.
+  const accountFields = { ...updates, verified: true };
+  delete accountFields.ig_id;
+  db(await supabase.from('users').update(accountFields).eq('id', targetUuid).select('id').single());
   return { ...existingUser, ...rest };
 }
 
