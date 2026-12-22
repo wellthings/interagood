@@ -4057,7 +4057,7 @@ app.get(
     const onlyBusy = req.query.busy === 'true';
     const onlyAssignable = req.query.assignable === 'true';
     const roleFilter = req.query.role && req.query.role !== 'all' ? String(req.query.role) : null;
-    const profileCols = 'user_id:id, date_of_birth, gender, pincode, full_name, business_name, category_name, age, experience_years, shop_years, education, design_software, city, state, address, partner_type, skill_level, has_tools, knows_work_completely, has_team, team_members_count, order_assign, profile_photo_url, banner_url, onboarding(ig_id, skill_level, payment_status, next_due_at), dashboard(is_online), role, username, phone, created_at';
+    const profileCols = 'user_id:id, last_order_assigned_at, date_of_birth, gender, pincode, full_name, business_name, category_name, age, experience_years, shop_years, education, design_software, city, state, address, partner_type, skill_level, has_tools, knows_work_completely, has_team, team_members_count, order_assign, profile_photo_url, banner_url, onboarding(ig_id, skill_level, payment_status, next_due_at), dashboard(is_online), role, username, phone, created_at';
     let profilesRes = await supabase.from('users').select(`${profileCols}, verified, reference_number, kyc_status`).limit(300);
     if (profilesRes.error && /verified|reference_number|order_assign|kyc_status|column|schema|42703|42P01/i.test(String(profilesRes.error.message || ''))) {
       profilesRes = await supabase.from('users').select(`${profileCols}, verified`).limit(300);
@@ -4101,6 +4101,7 @@ app.get(
         const isBusy = activeOrders.length > 0;
         return {
           id: p.user_id,
+          last_order_assigned_at: p.last_order_assigned_at,
           role: u.role,
           username: u.username,
           phone: u.phone,
