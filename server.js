@@ -247,7 +247,15 @@ const getUser = async (id) => {
   const { user_id: _p, ...profileRest } = profile;
   const { user_id: _o, ...onboardingRest } = onboarding;
   const { user_id: _d, ...dashboardRest } = dashboard;
-  return { ...profileRest, ...onboardingRest, ...dashboardRest, ...user };
+  const merged = { ...user, ...profileRest, ...onboardingRest, ...dashboardRest };
+  for (const key of ['id', ...IDENTITY_COLUMNS, 'email', 'created_at']) merged[key] = user[key];
+  // Accounts finalized by the application-first flow kept their decision on users.
+  if (!profile.kyc_approved_at && !profile.kyc_rejection_reason && user.kyc_status === 'approved' && user.kyc_approved_at) {
+    merged.kyc_status = 'approved';
+    merged.kyc_approved_at = user.kyc_approved_at;
+    merged.reference_number = user.reference_number;
+  }
+  return merged;
 };
 
 const updateUser = async (id, updates) => {
@@ -317,12 +325,7 @@ const resolveReturnOrigin = (rawOrigin) => {
   return fallback;
 };
 const recordPaymentInit = async (row) => {
-  try {
-    const { error } = await supabase.from('payment_transactions').insert(row);
-    if (error && !isMissingTableErr(error)) console.error('[payu init db]', error.message);
-  } catch (e) {
-    console.warn('[payu init db]', e?.message || e);
-  }
+  db(await supabase.from('payment_transactions').insert(row));
 };
 const getPaymentTx = async (txnid) => {
   try {
@@ -378,12 +381,16 @@ const safeEqualHex = (a, b) => {
 
 const hmacHex = (secret, data) => crypto.createHmac('sha256', secret).update(data).digest('hex');
 
+async function requireApprovedKyc(id) {
+  const verification = await getKycRecordForUser(id);
+  if (verification?.status !== 'approved') throw new HttpError(403, 'KYC approval is required before activation');
+}
+
 const activateSubscriber = async (id, reference) => {
   const user = await getUser(id);
   const plan = PLANS[user.role];
   if (!plan) throw new HttpError(403, 'No plan for this role');
-  const verification = await getKycRecordForUser(id);
-  if (verification?.status !== 'approved') throw new HttpError(403, 'KYC approval is required before activation');
+  await requireApprovedKyc(id);
   const now = new Date();
   const nextDue = new Date(now);
   nextDue.setMonth(nextDue.getMonth() + 1);
@@ -1235,6 +1242,7 @@ app.post(
   auth,
   wrap(async (req, res) => {
     const user = await getUser(req.params.uuid);
+    await requireApprovedKyc(user.id);
     const plan = PLANS[user.role];
     if (!plan) throw new HttpError(403, 'No plan available for this role');
     if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) throw new HttpError(503, 'Payments are not configured');
@@ -1382,6 +1390,7 @@ app.post(
   wrap(async (req, res) => {
     if (!isPayuConfigured()) throw new HttpError(503, 'PayU is not configured on the server');
     const user = await getUser(req.auth.sub);
+    await requireApprovedKyc(user.id);
     const plan = PLANS[user.role];
     if (!plan) throw new HttpError(403, 'No plan available for this role');
     const returnOrigin = resolveReturnOrigin(req.body?.returnOrigin || req.get('origin'));
@@ -4246,8 +4255,8 @@ app.get(
           order_assign: p.order_assign === true,
           verified: !!p.verified,
           reference_number: p.reference_number || null,
-          kyc_status: p.kyc_status || (p.business_name && p.verified !== false ? 'approved' : 'pending'),
-          kyc_approved: p.kyc_status === 'approved' || (!!p.verified && !!p.business_name),
+          kyc_status: p.kyc_status || 'pending',
+          kyc_approved: p.kyc_status === 'approved',
           profile_photo_url: p.profile_photo_url || null,
           banner_url: p.banner_url || null,
           private_samples: sampleMap.get(p.user_id) || [],
