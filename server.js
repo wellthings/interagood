@@ -1048,6 +1048,7 @@ const setupSchemas = {
     skill_level: skillLevel.default('intermediate'),
     education: z.string().trim().max(150).nullish().or(z.literal('')),
     courses_completed: z.string().trim().max(150).nullish().or(z.literal('')),
+    gender: z.enum(['male', 'female']),
     design_software: z.string().trim().max(80).nullish().or(z.literal('')),
   }),
 };
@@ -1895,7 +1896,7 @@ const draftSchema = kycRequestSchema.omit({
 });
 app.put('/api/users/:uuid/kyc-draft', auth, wrap(async (req, res) => {
   const user = await getUser(req.params.uuid);
-  const fields = parse(draftSchema, req.body);
+  const fields = parse(user.role === 'architect' ? draftSchema.extend({ gender: z.enum(['male', 'female']) }) : draftSchema, req.body);
   const row = { ...fields, id: 'kyc_' + user.id, user_uuid: user.id, phone: user.phone,
     role: user.role, username: user.username, status: 'pending', submitted: false };
   const result = await supabase.from('kyc_verifications').insert(row);
@@ -1918,7 +1919,7 @@ app.post(
     if (user.role === 'partner' && user.restricted_until && new Date(user.restricted_until).getTime() > Date.now()) {
       throw new HttpError(403, 'Aapke 7 din abhi poore nahi hue hain. 7 din baad hi aap dobara apply kar sakte hain.');
     }
-    const body = parse(kycRequestSchema, req.body);
+    const body = parse(user.role === 'architect' ? kycRequestSchema.extend({ gender: z.enum(['male', 'female']) }) : kycRequestSchema, req.body);
     const dob = body.date_of_birth || user.date_of_birth || null;
     const calcAge = body.age != null ? body.age : (dob ? calculateAgeFromDob(dob) : null);
     if (calcAge !== null && calcAge < 18) {
@@ -1962,6 +1963,7 @@ app.post(
       knows_work_completely: !!body.knows_work_completely,
       experience_years: body.experience_years ?? null,
       courses_completed: body.courses_completed || '',
+      gender: body.gender || null,
       design_software: body.design_software || '',
       shop_years: body.shop_years ?? null,
       address: body.address || '',
