@@ -4057,7 +4057,7 @@ app.get(
     const onlyBusy = req.query.busy === 'true';
     const onlyAssignable = req.query.assignable === 'true';
     const roleFilter = req.query.role && req.query.role !== 'all' ? String(req.query.role) : null;
-    const profileCols = 'user_id:id, full_name, business_name, category_name, age, experience_years, shop_years, education, design_software, city, state, address, partner_type, skill_level, has_tools, knows_work_completely, has_team, team_members_count, order_assign, profile_photo_url, banner_url, onboarding(ig_id, skill_level, payment_status, next_due_at), dashboard(is_online), role, username, phone, created_at';
+    const profileCols = 'user_id:id, date_of_birth, gender, pincode, full_name, business_name, category_name, age, experience_years, shop_years, education, design_software, city, state, address, partner_type, skill_level, has_tools, knows_work_completely, has_team, team_members_count, order_assign, profile_photo_url, banner_url, onboarding(ig_id, skill_level, payment_status, next_due_at), dashboard(is_online), role, username, phone, created_at';
     let profilesRes = await supabase.from('users').select(`${profileCols}, verified, reference_number, kyc_status`).limit(300);
     if (profilesRes.error && /verified|reference_number|order_assign|kyc_status|column|schema|42703|42P01/i.test(String(profilesRes.error.message || ''))) {
       profilesRes = await supabase.from('users').select(`${profileCols}, verified`).limit(300);
@@ -4105,6 +4105,9 @@ app.get(
           username: u.username,
           phone: u.phone,
           ig_id: p.onboarding ? p.onboarding.ig_id : null,
+          date_of_birth: p.date_of_birth,
+          gender: p.gender,
+          pincode: p.pincode,
           full_name: p.full_name,
           business_name: p.business_name,
           category_name: p.category_name,
@@ -4143,7 +4146,7 @@ app.get(
         if (roleFilter && u.role !== roleFilter) return false;
         if (onlyOnline && !u.is_online) return false;
         if (onlyBusy && !u.is_busy) return false;
-        if (onlyAssignable && (!['partner', 'architect'].includes(u.role) || !u.is_online || u.is_busy)) return false;
+        if (onlyAssignable && (!['partner', 'architect', 'site_inspector'].includes(u.role) || !u.is_online || u.is_busy)) return false;
         return true;
       });
 
@@ -4176,8 +4179,8 @@ app.post(
     }
 
     const assignee = await getUser(body.partner_id);
-    if (!['partner', 'architect'].includes(assignee.role)) {
-      throw new HttpError(400, 'Only Partners or Architects can be assigned to orders (not Suppliers).');
+    if (!['partner', 'architect', 'site_inspector'].includes(assignee.role)) {
+      throw new HttpError(400, 'Select a Partner, Architect or SI.');
     }
     if (!assignee.username) {
       throw new HttpError(400, 'Selected Partner/Architect has no valid username.');
