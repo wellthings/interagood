@@ -3143,16 +3143,10 @@ app.get(
   }),
 );
 
-const validBudgetRanges = new Set(['500-900', 'none']);
-for (let low = 900, high = 1400; high <= 30000; low = high, high += 500) {
-  validBudgetRanges.add(`${low}-${high}`);
-}
-
 const cartItemSchema = z.object({
   category: z.string().trim().min(1).max(80),
   module: z.string().trim().min(1).max(80),
   mode: z.enum(['new', 'repair', 'renovation', 'full_interior']),
-  expected_budget: z.string().trim().min(1).max(30).optional().default(''),
 });
 
 const quoteDetailsSchema = z.object({
@@ -3175,8 +3169,6 @@ const quoteDetailsSchema = z.object({
   }),
   visit_schedule: z.enum(['immediate', 'scheduled']),
   visit_date: z.iso.date().nullable(),
-  expected_budget: z.number().int().positive().max(1_000_000_000_000),
-  budget_unit: z.literal('lakhs').optional(),
   alternate_contact: z.string().regex(/^\d{10}$/, 'Alternate contact must be a 10-digit mobile number').nullable().optional(),
 }).superRefine((value, ctx) => {
   if (value.visit_schedule === 'scheduled' && !value.visit_date) {
@@ -3205,11 +3197,6 @@ const cartRequestSchema = z.object({
   longitude: z.number().min(-180).max(180).optional(),
   items: z.array(cartItemSchema).min(1).max(100),
   quote_details: quoteDetailsSchema.optional(),
-}).superRefine((value, ctx) => {
-  value.items.forEach((item, index) => {
-    if (!item.expected_budget) ctx.addIssue({ code: 'custom', path: ['items', index, 'expected_budget'], message: 'Expected budget range is required for every cart item' });
-    if (item.expected_budget && !validBudgetRanges.has(item.expected_budget)) ctx.addIssue({ code: 'custom', path: ['items', index, 'expected_budget'], message: 'Invalid expected budget range' });
-  });
 });
 
 // ---------- order assignment metadata (persists unit bundles & partner acceptance cleanly across DB schemas) ----------
