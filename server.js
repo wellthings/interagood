@@ -2150,6 +2150,7 @@ app.patch(
       if (targetUuid) {
         const profileUpdate = await supabase.from('users').update({
           kyc_status: 'rejected',
+          rejection_expires_at: new Date(Date.now() + 60_000).toISOString(),
           kyc_rejection_reason: body.rejection_reason || 'Documents rejected. Please re-upload clear photos and submit for verification again.',
           updated_at: now,
         }).eq('id', targetUuid);
@@ -4483,5 +4484,14 @@ app.use((err, _req, res, _next) => {
   const exposeMessage = status < 500 || isKycAction;
   res.status(status).json({ success: false, message: exposeMessage ? err.message : 'Internal server error' });
 });
+
+// Expiry is persisted so a Railway restart only delays the next sweep.
+setInterval(async () => {
+  try {
+    db(await supabase.rpc('expire_rejected_signups'));
+  } catch (err) {
+    console.error('[kyc] Rejected account cleanup failed', err.message);
+  }
+}, 15_000).unref();
 
 app.listen(PORT, '0.0.0.0', () => console.log(`[interagood-backend] listening on port ${PORT}`));
