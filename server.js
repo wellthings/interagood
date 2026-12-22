@@ -8,7 +8,7 @@ import rateLimit from 'express-rate-limit';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
-import pg from 'pg';
+
 import { createClient } from '@supabase/supabase-js';
 import { isPayuConfigured, getPayuConfigSummary, buildPayuOrder, verifyPayuHash, verifyPayuTransaction } from './payu.js';
 
@@ -16,7 +16,7 @@ const {
   PORT = 3000,
   SUPABASE_URL,
   SUPABASE_SERVICE_ROLE_KEY,
-  SUPABASE_DB_URL,
+
   JWT_SECRET,
   JWT_REFRESH_SECRET,
   JWT_ACCESS_EXPIRES_IN = '7d',
@@ -225,58 +225,37 @@ const auth = (req, _res, next) => {
 // Coordinates stay in the DB only and are never sent to the app
 const sanitizeUser = ({ password_hash, latitude, longitude, ...rest }) => rest;
 
-// users holds only login identity; everything else lives in profiles (one row per user).
+// Approved business information and signup credentials belong to the account.
 // getUser/updateUser present both as one object so the rest of the API stays unchanged.
-const IDENTITY_COLUMNS = ['role', 'phone', 'username', 'password_hash'];
+
 
 const ONBOARDING_COLUMNS = ['ig_id', 'skill_level', 'payment_status', 'payment_due_date', 'last_paid_at', 'next_due_at', 'leads_status', 'terms_accepted'];
 const DASHBOARD_COLUMNS = ['is_online', 'daily_upload_count', 'daily_upload_reset_at'];
 
 const getUser = async (id) => {
-  const [userResult, profileResult, onboardingResult, dashboardResult] = await Promise.all([
+  const [userResult, onboardingResult, dashboardResult] = await Promise.all([
     supabase.from('users').select('*').eq('id', id).maybeSingle(),
-    supabase.from('profiles').select('*').eq('user_id', id).maybeSingle(),
-    supabase.from('onboarding').select('*').eq('user_id', id).maybeSingle(),
+    supabase.from('onboarding').select(ONBOARDING_COLUMNS.join(',')).eq('user_id', id).maybeSingle(),
     supabase.from('dashboard').select('*').eq('user_id', id).maybeSingle(),
   ]);
   const user = db(userResult);
   if (!user) throw new HttpError(404, 'User not found');
-  const profile = db(profileResult) || {};
   const onboarding = db(onboardingResult) || {};
   const dashboard = db(dashboardResult) || {};
-  const { user_id: _p, ...profileRest } = profile;
   const { user_id: _o, ...onboardingRest } = onboarding;
   const { user_id: _d, ...dashboardRest } = dashboard;
-  const merged = { ...user, ...profileRest, ...onboardingRest, ...dashboardRest };
-  for (const key of ['id', ...IDENTITY_COLUMNS, 'email', 'created_at']) merged[key] = user[key];
-  // Accounts finalized by the application-first flow kept their decision on users.
-  if (!profile.kyc_approved_at && !profile.kyc_rejection_reason && user.kyc_status === 'approved' && user.kyc_approved_at) {
-    merged.kyc_status = 'approved';
-    merged.kyc_approved_at = user.kyc_approved_at;
-    merged.reference_number = user.reference_number;
-  }
-  return merged;
+  return { ...onboardingRest, ...dashboardRest, ...user };
 };
 
 const updateUser = async (id, updates) => {
   const now = new Date().toISOString();
-  const identity = Object.fromEntries(Object.entries(updates).filter(([k]) => IDENTITY_COLUMNS.includes(k)));
-  const onboarding = Object.fromEntries(Object.entries(updates).filter(([k]) => ONBOARDING_COLUMNS.includes(k)));
-  const dashboard = Object.fromEntries(Object.entries(updates).filter(([k]) => DASHBOARD_COLUMNS.includes(k)));
-  const profile = Object.fromEntries(
-    Object.entries(updates).filter(([k]) => !IDENTITY_COLUMNS.includes(k) && !ONBOARDING_COLUMNS.includes(k) && !DASHBOARD_COLUMNS.includes(k)),
-  );
-  // Skill level is kept on onboarding for existing consumers and mirrored to
-  // profiles so the approved profile contains the complete KYC data.
-  if (Object.prototype.hasOwnProperty.call(updates, 'skill_level')) profile.skill_level = updates.skill_level;
+  const onboarding = Object.fromEntries(Object.entries(updates).filter(([key]) => ONBOARDING_COLUMNS.includes(key)));
+  const dashboard = Object.fromEntries(Object.entries(updates).filter(([key]) => DASHBOARD_COLUMNS.includes(key)));
+  const account = Object.fromEntries(Object.entries(updates).filter(([key]) =>
+    !DASHBOARD_COLUMNS.includes(key) && (!ONBOARDING_COLUMNS.includes(key) || key === 'skill_level')
+  ));
   const writes = [];
-  if (Object.keys(identity).length) {
-    writes.push(supabase.from('users').update({ ...identity, updated_at: now }).eq('id', id).select('id').then((result) => {
-      const rows = db(result);
-      if (!rows.length) throw new HttpError(404, 'User not found');
-    }));
-  }
-  if (Object.keys(profile).length) writes.push(supabase.from('profiles').upsert({ user_id: id, ...profile, updated_at: now }, { onConflict: 'user_id' }).then(db));
+  if (Object.keys(account).length) writes.push(supabase.from('users').update({ ...account, updated_at: now }).eq('id', id).select('id').single().then(db));
   if (Object.keys(onboarding).length) writes.push(supabase.from('onboarding').upsert({ user_id: id, ...onboarding, updated_at: now }, { onConflict: 'user_id' }).then(db));
   if (Object.keys(dashboard).length) writes.push(supabase.from('dashboard').upsert({ user_id: id, ...dashboard, updated_at: now }, { onConflict: 'user_id' }).then(db));
   await Promise.all(writes);
@@ -324,28 +303,14 @@ const resolveReturnOrigin = (rawOrigin) => {
   } catch {}
   return fallback;
 };
-const recordPaymentInit = async (row) => {
-  db(await supabase.from('payment_transactions').insert(row));
-};
-const getPaymentTx = async (txnid) => {
-  try {
-    const { data, error } = await supabase.from('payment_transactions').select('*').eq('txnid', txnid).maybeSingle();
-    if (error && !isMissingTableErr(error)) console.error('[payu get tx]', error.message);
-    return data || null;
-  } catch {
-    return null;
-  }
-};
+const recordPaymentInit = async (row) => db(await supabase.rpc('save_account_payment', {
+  p_user: row.user_id, p_txnid: row.txnid, p_data: row,
+}));
+const getPaymentTx = async (txnid) => db(await supabase.rpc('read_account_payment', { p_txnid: txnid }));
 const updatePaymentTx = async (txnid, updates) => {
-  try {
-    const { error } = await supabase
-      .from('payment_transactions')
-      .update({ ...updates, updated_at: new Date().toISOString() })
-      .eq('txnid', txnid);
-    if (error && !isMissingTableErr(error)) console.error('[payu update tx]', error.message);
-  } catch (e) {
-    console.warn('[payu update tx]', e?.message || e);
-  }
+  const existing = await getPaymentTx(txnid);
+  if (!existing) throw new HttpError(404, 'Unknown payment');
+  db(await supabase.rpc('save_account_payment', { p_user: existing.user_id, p_txnid: txnid, p_data: updates }));
 };
 
 // Monthly one-time plan per role (no AutoPay). Amount is charged once per paid cycle.
@@ -424,7 +389,7 @@ app.get('/api/health', wrap(async (_req, res) => {
     return r.error ? { exists: false, code: r.error.code || null, message: r.error.message } : { exists: true };
   };
   const tables = {};
-  for (const t of ['users', 'profiles', 'onboarding', 'dashboard', 'user_samples', 'product_listings', 'partner_categories', 'partner_repairing_services', 'supplier_categories', 'order_assignments', 'admin_panel', 'payment_transactions', 'kyc_verifications']) {
+  for (const t of ['users', 'onboarding', 'dashboard', 'user_samples', 'product_listings', 'partner_categories', 'partner_repairing_services', 'supplier_categories', 'order_assignments', 'admin_panel', 'kyc_verifications']) {
     tables[t] = await checkTable(t);
   }
   const [aLegacy, aPass] = await Promise.all([
@@ -433,7 +398,7 @@ app.get('/api/health', wrap(async (_req, res) => {
   ]);
   const profileColumns = {};
   for (const column of ['date_of_birth', 'age', 'verified', 'restricted_until', 'reference_number', 'order_assign', 'kyc_status', 'kyc_approved_at']) {
-    const r = await supabase.from('profiles').select(column).limit(1);
+    const r = await supabase.from('users').select(column).limit(1);
     profileColumns[column] = r.error
       ? { exists: false, code: r.error.code || null, message: r.error.message }
       : { exists: true };
@@ -456,7 +421,7 @@ app.get(
       (field === 'username' && value.length >= 3);
     if (!valid) return res.json({ field, value, available: false });
 
-    let query = field === 'email' ? supabase.from('profiles').select('user_id').limit(1) : supabase.from('users').select('id').limit(1);
+    let query = supabase.from('users').select('id').limit(1);
     query = field === 'phone' ? query.eq('phone', value) : query.ilike(field, escapeLike(value));
     const rows = db(await query);
     res.json({ field, value, available: rows.length === 0 });
@@ -622,16 +587,11 @@ app.post(
         .select('id, role, username')
         .single(),
     );
-    const { error: baseProfileErr } = await supabase.from('profiles').insert({ user_id: user.id });
-    let profileError = baseProfileErr || null;
-    if (!profileError) {
-      const results = await Promise.all([
-        supabase.from('onboarding').insert({ user_id: user.id, terms_accepted: true }),
-        supabase.from('dashboard').insert({ user_id: user.id }),
-      ]);
-      const subErr = results.find((r) => r && r.error);
-      if (subErr) profileError = subErr.error;
-    }
+    const results = await Promise.all([
+      supabase.from('onboarding').insert({ user_id: user.id, terms_accepted: true }),
+      supabase.from('dashboard').insert({ user_id: user.id }),
+    ]);
+    const profileError = results.find(result => result.error)?.error;
     if (profileError) {
       await supabase.from('users').delete().eq('id', user.id);
       console.error('[supabase]', profileError);
@@ -654,13 +614,7 @@ app.post(
     const { identifier, phone, password } = parse(loginSchema, req.body);
     const column = identifier.includes('@') ? 'email' : /^[\d+\s-]{10,}$/.test(identifier) ? 'phone' : 'username';
     const value = column === 'phone' ? normalizePhone(identifier) : identifier;
-    let user;
-    if (column === 'email') {
-      const profile = db(await supabase.from('profiles').select('user_id').ilike('email', escapeLike(value)).maybeSingle());
-      user = profile && db(await supabase.from('users').select('*').eq('id', profile.user_id).maybeSingle());
-    } else {
-      user = db(await supabase.from('users').select('*').ilike(column, escapeLike(value)).maybeSingle());
-    }
+    const user = db(await supabase.from('users').select('*').ilike(column, escapeLike(value)).maybeSingle());
     if (!user || user.role === 'admin') {
       throw new HttpError(401, 'Invalid credentials');
     }
@@ -970,6 +924,7 @@ app.patch(
   '/api/users/:uuid/profile',
   auth,
   wrap(async (req, res) => {
+    await requireApprovedKyc(req.params.uuid);
     const body = parse(profileSchema, req.body);
     if (req.auth.role === 'supplier' && !(body.latitude && body.longitude)) {
       throw new HttpError(400, 'Supplier must provide shop location');
@@ -997,6 +952,7 @@ app.patch(
   '/api/users/:uuid/business-profile',
   auth,
   wrap(async (req, res) => {
+    await requireApprovedKyc(req.params.uuid);
     const updates = parse(businessSchema, req.body);
     for (const key of ['profile_photo_url', 'banner_url']) {
       if (updates[key] === '') updates[key] = null;
@@ -1112,6 +1068,7 @@ app.post(
   '/api/users/:uuid/profile-setup',
   auth,
   wrap(async (req, res) => {
+    await requireApprovedKyc(req.params.uuid);
     const role = req.auth.role;
     const schema = setupSchemas[role];
     if (!schema) throw new HttpError(403, 'Unknown role');
@@ -1134,7 +1091,7 @@ app.post(
     let verifiedFlag = null;
     if (role === 'partner') {
       // Block re-apply while the 7-day unverified cooldown is still active.
-      const existing = await supabase.from('profiles').select('restricted_until').eq('user_id', req.params.uuid).maybeSingle();
+      const existing = await supabase.from('users').select('restricted_until').eq('id', req.params.uuid).maybeSingle();
       const until = (existing && existing.data && existing.data.restricted_until) ? new Date(existing.data.restricted_until).getTime() : 0;
       if (until > Date.now()) {
         throw new HttpError(403, 'Aapke 7 din abhi poore nahi hue hain. 7 din baad hi aap dobara apply kar sakte hain.');
@@ -1233,6 +1190,7 @@ app.patch(
   '/api/users/:uuid/branding',
   auth,
   wrap(async (req, res) => {
+    await requireApprovedKyc(req.params.uuid);
     await updateUser(req.params.uuid, parse(brandingSchema, req.body));
     res.json({ success: true, message: 'Profile updated' });
   }),
@@ -1334,6 +1292,8 @@ const processPayuPostback = async (postback) => {
   const plan = PLANS[user.role];
   const expectedAmount = plan ? Number((plan.amountPaise / 100).toFixed(2)) : null;
   const existingTx = await getPaymentTx(postback.txnid);
+  if (!existingTx || existingTx.user_id !== user.id) return { ok: false, reason: 'user', origin };
+  if (existingTx.status === 'success') return { ok: true, txnid: postback.txnid, origin: resolveReturnOrigin(existingTx.return_origin) };
   const returnOrigin = resolveReturnOrigin(existingTx?.return_origin || postback.udf2);
   const normalizedStatus = String(postback.status || '').trim().toLowerCase();
 
@@ -1398,7 +1358,7 @@ app.post(
     if (!plan) throw new HttpError(403, 'No plan available for this role');
     const returnOrigin = resolveReturnOrigin(req.body?.returnOrigin || req.get('origin'));
     const publicApi = API_PUBLIC_URL || `${req.protocol}://${req.get('host')}`;
-    const txnid = `ig${Date.now()}${Math.floor(Math.random() * 900 + 100)}`;
+    const txnid = crypto.randomUUID().replace(/-/g, '');
     const amountStr = (plan.amountPaise / 100).toFixed(2);
     await recordPaymentInit({
       txnid,
@@ -1462,11 +1422,11 @@ app.get(
     const txnid = String(req.params.txnid || '').trim();
     if (!txnid || txnid.length > 64) throw new HttpError(400, 'Invalid transaction id');
     const existingTx = await getPaymentTx(txnid);
-    if (existingTx && existingTx.user_id !== user.id) {
+    if (!existingTx || existingTx.user_id !== user.id) {
       throw new HttpError(403, 'Transaction does not belong to this account');
     }
-    if (isPaymentActive(user) && existingTx?.status === 'success') {
-      return res.json({ success: true, verified: true, payment_status: 'paid', next_due_at: user.next_due_at });
+    if (existingTx.status === 'success') {
+      return res.json({ success: true, verified: true, payment_status: effectivePaymentStatus(user), next_due_at: user.next_due_at });
     }
     const plan = PLANS[user.role];
     const expectedAmount = plan ? Number((plan.amountPaise / 100).toFixed(2)) : null;
@@ -1677,6 +1637,16 @@ app.post(
     }
     if (isPrivate && (bucket === 'partner_samples' || bucket === 'verification_docs')) {
       const { data, error: signErr } = await supabase.storage.from(bucket).createSignedUrl(path, 60 * 60 * 24 * 7);
+      if (isKycTemp) {
+        const field = { kyc_front: 'aadhaar_front', kyc_back: 'aadhaar_back', kyc_selfie: 'selfie', kyc_toolbox: 'tools_photo' }[kind];
+        const saved = await supabase.from('kyc_verifications').update({
+          [field + '_path']: path, [field + '_url']: data?.signedUrl || '',
+        }).eq('id', 'kyc_' + req.params.uuid).eq('submitted', false).select('id');
+        if (signErr || saved.error || !saved.data?.length) {
+          await supabase.storage.from(bucket).remove([path]);
+          throw new HttpError(409, 'Save your business profile before uploading documents.');
+        }
+      }
       res.status(201).json({ success: true, url: signErr ? publicUrl(path, bucket) : data.signedUrl, path, bucket });
       return;
     }
@@ -1752,17 +1722,6 @@ async function readKycFallbackMap() {
   }
 }
 
-async function writeKycFallbackRecord(rec) {
-  try {
-    const map = await readKycFallbackMap();
-    map[rec.id] = rec;
-    await supabase.storage.from(STORAGE_BUCKET).upload(KYC_FALLBACK_PATH, JSON.stringify(map), {
-      contentType: 'application/json',
-      upsert: true,
-    });
-  } catch {}
-}
-
 async function removeKycFallbackRecord(id) {
   const map = await readKycFallbackMap();
   if (!Object.prototype.hasOwnProperty.call(map, id)) return;
@@ -1804,6 +1763,7 @@ async function getKycRecordForUser(userUuid) {
     .from('kyc_verifications')
     .select('*')
     .eq('user_uuid', userUuid)
+    .eq('submitted', true)
     .order('updated_at', { ascending: false })
     .limit(1)
     .maybeSingle();
@@ -1874,26 +1834,8 @@ async function getKycRecordById(id) {
 async function upsertKycRecord(rec) {
   const cleanRow = { ...rec };
   delete cleanRow.uuid;
-  for (let attempt = 0; attempt < 10; attempt++) {
-    const res = await supabase.from('kyc_verifications').upsert(cleanRow, { onConflict: 'id' }).select('*').maybeSingle();
-    if (!res.error) {
-      await writeKycFallbackRecord(res.data || cleanRow);
-      return hydrateKycRecord(res.data || cleanRow);
-    }
-    if (isKycTableMissingError(res.error)) {
-      const m = String(res.error.message || '').match(/['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s+column/i) ||
-                String(res.error.message || '').match(/column\s+['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/i);
-      if (m && m[1] && m[1] in cleanRow) {
-        delete cleanRow[m[1]];
-        continue;
-      }
-      await writeKycFallbackRecord(rec);
-      return hydrateKycRecord(rec);
-    }
-    throw new HttpError(500, res.error.message || 'Could not save KYC request');
-  }
-  await writeKycFallbackRecord(rec);
-  return hydrateKycRecord(rec);
+  const saved = db(await supabase.from('kyc_verifications').upsert(cleanRow, { onConflict: 'id' }).select('*').single());
+  return hydrateKycRecord(saved);
 }
 
 function sortKycQueue(rows) {
@@ -1910,92 +1852,6 @@ function sortKycQueue(rows) {
     }
     return new Date(b.reviewed_at || b.updated_at || 0).getTime() - new Date(a.reviewed_at || a.updated_at || 0).getTime();
   });
-}
-
-async function saveApprovedKycToProfile(rec, referenceNumber, orderAssign) {
-  const targetUuid = rec.user_uuid || rec.uuid;
-  if (!targetUuid) throw new HttpError(400, 'Missing user_uuid on KYC record');
-  const existingUser = await getUser(targetUuid);
-  const role = existingUser.role || rec.role || 'partner';
-  const igId = existingUser.ig_id || rec.ig_id || null;
-  const now = new Date().toISOString();
-
-  let catId = rec.category_id ? Number(rec.category_id) : null;
-  let catName = rec.category_name || existingUser.category_name || null;
-  const dob = rec.date_of_birth || existingUser.date_of_birth || null;
-  const age = rec.age != null ? Number(rec.age) : (dob ? calculateAgeFromDob(dob) : existingUser.age ?? null);
-
-  // Temporary verification photos are never copied into profiles.
-  const updates = {
-    full_name: rec.full_name || existingUser.full_name || null,
-    date_of_birth: dob,
-    age,
-    business_name: rec.business_name || existingUser.business_name || null,
-    partner_type: rec.partner_type || existingUser.partner_type || null,
-    category_id: catId ?? existingUser.category_id ?? null,
-    category_name: catName,
-    skill_level: rec.skill_level || existingUser.skill_level || 'intermediate',
-    has_tools: rec.has_tools != null ? !!rec.has_tools : !!existingUser.has_tools,
-    has_team: rec.has_team != null ? !!rec.has_team : !!existingUser.has_team,
-    team_members_count: rec.has_team ? (Number(rec.team_members_count) || 0) : 0,
-    knows_work_completely: rec.knows_work_completely != null ? !!rec.knows_work_completely : !!existingUser.knows_work_completely,
-    experience_years: rec.experience_years != null ? Number(rec.experience_years) : (existingUser.experience_years ?? null),
-    shop_years: rec.shop_years != null ? Number(rec.shop_years) : (existingUser.shop_years ?? null),
-    address: rec.address || existingUser.address || null,
-    city: rec.city || existingUser.city || null,
-    state: rec.state || existingUser.state || null,
-    pincode: rec.pincode || existingUser.pincode || null,
-    latitude: rec.latitude != null ? Number(rec.latitude) : (existingUser.latitude ?? null),
-    longitude: rec.longitude != null ? Number(rec.longitude) : (existingUser.longitude ?? null),
-    profile_photo_url: rec.profile_photo_url || existingUser.profile_photo_url || null,
-    banner_url: rec.banner_url || existingUser.banner_url || null,
-    reference_number: referenceNumber,
-    order_assign: orderAssign === true,
-    kyc_status: 'approved',
-    kyc_approved_at: now,
-    kyc_rejection_reason: null,
-  };
-  if (igId) updates.ig_id = igId;
-
-  if (role === 'architect') {
-    updates.education = rec.courses_completed || rec.education || existingUser.education || null;
-    updates.design_software = rec.design_software || existingUser.design_software || null;
-  }
-  if (role === 'partner') {
-    updates.education = rec.courses_completed || rec.education || existingUser.education || null;
-  }
-
-  let rest = { ...updates };
-  let profileSaved = false;
-  for (let attempt = 0; attempt < 12; attempt++) {
-    try {
-      await updateUser(targetUuid, rest);
-      profileSaved = true;
-      break;
-    } catch (err) {
-      const message = String((err && err.message) || '');
-      const missingColumnMatch = /column|schema|42703|42P01|PGRST204/i.test(message);
-      if (!missingColumnMatch) throw err;
-      const quoted = message.match(/['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s+column/i);
-      const named = message.match(/(?:column|field)\s+([A-Za-z_][A-Za-z0-9_]*)/i);
-      const dotted = message.match(/profiles\.([A-Za-z_][A-Za-z0-9_]*)/i);
-      const inSchemaCache = message.match(/Could not find the ['"]([A-Za-z_][A-Za-z0-9_]*)['"] column/i);
-      const column = (inSchemaCache && inSchemaCache[1]) || (quoted && quoted[1]) || (dotted && dotted[1]) || (named && named[1]);
-      if (!column || !(column in rest) || ['reference_number', 'order_assign', 'kyc_status', 'kyc_approved_at'].includes(column)) {
-        throw new HttpError(500, 'Profile save failed: ' + message);
-      }
-      delete rest[column];
-    }
-  }
-  if (!profileSaved) throw new HttpError(500, 'Profile save failed because the profiles table schema is incomplete.');
-  if (typeof rest.order_assign !== 'boolean') {
-    throw new HttpError(500, 'The profiles.order_assign migration is required before approving KYC.');
-  }
-  // The approval payload above expressly lists business fields. ig_id belongs to onboarding.
-  const accountFields = { ...updates, verified: true };
-  delete accountFields.ig_id;
-  db(await supabase.from('users').update(accountFields).eq('id', targetUuid).select('id').single());
-  return { ...existingUser, ...rest };
 }
 
 const kycRequestSchema = z.object({
@@ -2033,6 +1889,24 @@ const kycRequestSchema = z.object({
   tools_photo_path: z.string().trim().max(400).optional().default(''),
 });
 
+const draftSchema = kycRequestSchema.omit({
+  aadhaar_front_url: true, aadhaar_back_url: true, selfie_url: true, tools_photo_url: true,
+  aadhaar_front_path: true, aadhaar_back_path: true, selfie_path: true, tools_photo_path: true,
+});
+app.put('/api/users/:uuid/kyc-draft', auth, wrap(async (req, res) => {
+  const user = await getUser(req.params.uuid);
+  const fields = parse(draftSchema, req.body);
+  const row = { ...fields, id: 'kyc_' + user.id, user_uuid: user.id, phone: user.phone,
+    role: user.role, username: user.username, status: 'pending', submitted: false };
+  const result = await supabase.from('kyc_verifications').insert(row);
+  if (result.error?.code === '23505') {
+    const edited = db(await supabase.from('kyc_verifications').update(fields)
+      .eq('id', row.id).eq('submitted', false).select('id'));
+    if (!edited.length) throw new HttpError(409, 'Verification is already submitted');
+  } else db(result);
+  res.json({ success: true });
+}));
+
 app.post(
   '/api/users/:uuid/kyc-request',
   auth,
@@ -2059,13 +1933,16 @@ app.post(
 
     const igId = await ensureIgId(user.id);
     await supabase.from('onboarding').upsert({ user_id: user.id, ig_id: igId, updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
-    const clearRejection = await supabase.from('profiles').update({ kyc_status: 'pending', kyc_rejection_reason: null, updated_at: new Date().toISOString() }).eq('user_id', user.id);
-    if (clearRejection.error) throw new HttpError(500, clearRejection.error.message || 'Could not reset the previous rejection notice.');
-
-    const existing = await getKycRecordById('kyc_' + user.id);
+    const existing = db(await supabase.from('kyc_verifications').select('*').eq('id', 'kyc_' + user.id).maybeSingle());
+    if (!existing) throw new HttpError(409, 'Save your business profile before submitting documents');
+    if (existing.submitted) return res.json({ success: true, data: await hydrateKycRecord(existing) });
+    const docs = ['aadhaar_front', 'aadhaar_back', 'selfie'];
+    if (body.has_tools && user.role === 'partner') docs.push('tools_photo');
+    if (docs.some(key => !existing[key + '_path'])) throw new HttpError(400, 'Finish uploading the required documents.');
     const now = new Date().toISOString();
     const record = {
       id: 'kyc_' + user.id,
+      submitted: true,
       user_uuid: user.id,
       role: user.role,
       ig_id: igId,
@@ -2095,14 +1972,14 @@ app.post(
       longitude: body.longitude ?? null,
       profile_photo_url: body.profile_photo_url || '',
       banner_url: body.banner_url || '',
-      aadhaar_front_url: body.aadhaar_front_url,
-      aadhaar_back_url: body.aadhaar_back_url,
-      selfie_url: body.selfie_url,
-      tools_photo_url: body.tools_photo_url || '',
-      aadhaar_front_path: body.aadhaar_front_path || extractKycStoragePath(body.aadhaar_front_url),
-      aadhaar_back_path: body.aadhaar_back_path || extractKycStoragePath(body.aadhaar_back_url),
-      selfie_path: body.selfie_path || extractKycStoragePath(body.selfie_url),
-      tools_photo_path: body.tools_photo_path || extractKycStoragePath(body.tools_photo_url),
+      aadhaar_front_url: existing.aadhaar_front_url || '',
+      aadhaar_back_url: existing.aadhaar_back_url || '',
+      selfie_url: existing.selfie_url || '',
+      tools_photo_url: existing.tools_photo_url || '',
+      aadhaar_front_path: existing.aadhaar_front_path || '',
+      aadhaar_back_path: existing.aadhaar_back_path || '',
+      selfie_path: existing.selfie_path || '',
+      tools_photo_path: existing.tools_photo_path || '',
       status: 'pending',
       meet_url: '',
       meet_code: '',
@@ -2116,7 +1993,7 @@ app.post(
       updated_at: now,
     };
 
-    const saved = await upsertKycRecord(record);
+    const saved = db(await supabase.from('kyc_verifications').update(record).eq('id', existing.id).eq('submitted', false).select('*').single());
     res.status(201).json({ success: true, data: saved });
   }),
 );
@@ -2139,6 +2016,7 @@ app.get(
       .from('kyc_verifications')
       .select('*')
       .not('user_uuid', 'is', null)
+      .eq('submitted', true)
       .order('requested_at', { ascending: true })
       .limit(300);
     const dbRows = !dbRes.error && Array.isArray(dbRes.data) ? dbRes.data : [];
@@ -2147,7 +2025,7 @@ app.get(
     const fallbackUsers = Array.from(new Set(fallbackRows.map((r) => r.user_uuid || r.uuid).filter(Boolean)));
     let terminalUsers = new Set();
     if (fallbackUsers.length) {
-      const profileStates = await supabase.from('profiles').select('user_id, kyc_status').in('user_id', fallbackUsers);
+      const profileStates = await supabase.from('users').select('user_id:id, kyc_status').in('id', fallbackUsers);
       if (!profileStates.error && Array.isArray(profileStates.data)) {
         terminalUsers = new Set(profileStates.data
           .filter((p) => p.kyc_status === 'approved' || p.kyc_status === 'rejected')
@@ -2233,8 +2111,10 @@ app.patch(
       const refNo = String(body.reference_number || '').trim();
       if (!refNo) throw new HttpError(400, 'Reference Number is required before approving KYC.');
       const orderAssign = body.order_assign === true;
-      const savedProfile = await saveApprovedKycToProfile(rec, refNo, orderAssign);
-      await deleteKycRequestRecord(rec.id);
+      const owner = db(await supabase.rpc('approve_account_kyc', {
+        p_id: rec.id, p_reference: refNo, p_assign: orderAssign, p_version: rec.updated_at,
+      }));
+      const savedProfile = await getUser(owner);
       const displayName = String(rec.business_name || rec.full_name || 'Dost').trim().toUpperCase();
       const notifyMsg = 'CONGRATULATIONS ' + displayName + ', INTERAGOOD MEIN AAPKA SWAGAT HAI! AB AAP INTERAGOOD FAMILY KA HISSA HAIN. TO CHALO SAATH MILKAR KAAM KARTE HAIN AUR APNI ALAG BHAROSE KI PAHCHAAN BANATE HAIN.';
       const approvedRecord = {
@@ -2268,11 +2148,11 @@ app.patch(
     if (body.status === 'rejected') {
       const targetUuid = rec.user_uuid || rec.uuid;
       if (targetUuid) {
-        const profileUpdate = await supabase.from('profiles').update({
+        const profileUpdate = await supabase.from('users').update({
           kyc_status: 'rejected',
           kyc_rejection_reason: body.rejection_reason || 'Documents rejected. Please re-upload clear photos and submit for verification again.',
           updated_at: now,
-        }).eq('user_id', targetUuid);
+        }).eq('id', targetUuid);
         if (profileUpdate.error) throw new HttpError(500, profileUpdate.error.message || 'Could not save the rejection notice to profile.');
       }
       await deleteKycRequestRecord(rec.id);
@@ -2286,7 +2166,7 @@ app.patch(
 
     const targetUuid = rec.user_uuid || rec.uuid;
     if (targetUuid) {
-      const profileUpdate = await supabase.from('profiles').update({ kyc_status: 'pending', kyc_rejection_reason: null, updated_at: now }).eq('user_id', targetUuid);
+      const profileUpdate = await supabase.from('users').update({ kyc_status: 'pending', kyc_rejection_reason: null, updated_at: now }).eq('id', targetUuid);
       if (profileUpdate.error) throw new HttpError(500, profileUpdate.error.message || 'Could not clear rejection notice.');
     }
     const restored = await upsertKycRecord({
@@ -2757,11 +2637,9 @@ app.delete(
 // Card JSON never contains the phone number or coordinates. They are used only on the server to build the
 // call / chat / navigation links, which the client app opens when the matching button is tapped.
 const CARD_COLUMNS =
-  'user_id, business_name, profile_photo_url, banner_url, category_name, latitude, longitude, created_at, onboarding!inner(payment_status, next_due_at), dashboard(is_online), users!inner(role, username)';
-const flatCard = ({ user_id, users, onboarding, dashboard, created_at, ...rest }) => ({
+  'user_id:id, role, username, business_name, profile_photo_url, banner_url, category_name, latitude, longitude, created_at, onboarding!inner(payment_status, next_due_at), dashboard(is_online)';
+const flatCard = ({ user_id, onboarding, dashboard, created_at, ...rest }) => ({
   id: user_id,
-  role: users.role,
-  username: users.username,
   ...rest,
   ...(onboarding || {}),
   ...(dashboard || {}),
@@ -2793,7 +2671,7 @@ const toCard = (row, from) => {
 // Only paid users with a finished business profile whose monthly cycle has not expired are listed
 const listableCards = () =>
   supabase
-    .from('profiles')
+    .from('users')
     .select(CARD_COLUMNS)
     .eq('onboarding.payment_status', 'paid')
     .or(`next_due_at.is.null,next_due_at.gt.${new Date().toISOString()}`, { foreignTable: 'onboarding' })
@@ -2815,7 +2693,7 @@ app.get(
   wrap(async (req, res) => {
     const { role, category_id, q, lat, lng, limit, offset } = parse(cardListQuery, req.query);
     let query = listableCards();
-    if (role) query = query.eq('users.role', role);
+    if (role) query = query.eq('role', role);
     if (category_id) query = query.eq('category_id', category_id);
     if (q) query = query.ilike('business_name', `%${escapeLike(q)}%`);
     const from = lat != null && lng != null ? { lat, lng } : null;
@@ -2836,7 +2714,7 @@ app.get(
 
 const getCardRow = async (id) => {
   if (!z.string().uuid().safeParse(id).success) throw new HttpError(400, 'Invalid card id');
-  const row = db(await listableCards().eq('user_id', id).maybeSingle());
+  const row = db(await listableCards().eq('id', id).maybeSingle());
   if (!row) throw new HttpError(404, 'Card not found');
   return flatCard(row);
 };
@@ -2908,7 +2786,7 @@ app.get(
   publicLimiter,
   wrap(async (req, res) => {
     const { category_ids, lat, lng, max_km, limit } = parse(publicSupplierQuery, req.query);
-    let query = listableCards().eq('users.role', 'supplier');
+    let query = listableCards().eq('role', 'supplier');
     if (category_ids) query = query.in('category_id', category_ids.split(',').map(Number));
     const from = { lat, lng };
     const cards = db(await query.limit(500))
@@ -2966,8 +2844,8 @@ app.get(
       .in('role', ['partner', 'architect', 'supplier'])
       .limit(400);
     const profRes = await supabase
-      .from('profiles')
-      .select('*, onboarding(skill_level), dashboard(is_online)')
+      .from('users')
+      .select('user_id:id, business_name, profile_photo_url, banner_url, category_name, onboarding(skill_level), dashboard(is_online)')
       .limit(400);
 
     const byUser = new Map();
@@ -3642,7 +3520,7 @@ app.get(
     if (proIds.length) {
       const [uRes, pRes] = await Promise.all([
         supabase.from("users").select("id, role, username, phone").in("id", proIds),
-        supabase.from("profiles").select("user_id, business_name, full_name").in("user_id", proIds),
+        supabase.from("users").select("user_id:id, business_name, full_name").in("id", proIds),
       ]);
       const profByUser = new Map(((!pRes.error && pRes.data) ? pRes.data : []).map((p) => [p.user_id, p]));
       ((!uRes.error && uRes.data) ? uRes.data : []).forEach((u) => {
@@ -4106,7 +3984,7 @@ app.get(
     if (assigneeIds.length) {
       const [uRes, pRes] = await Promise.all([
         supabase.from("users").select("id, role, username, phone").in("id", assigneeIds),
-        supabase.from("profiles").select("user_id, business_name, full_name").in("user_id", assigneeIds),
+        supabase.from("users").select("user_id:id, business_name, full_name").in("id", assigneeIds),
       ]);
       const pMap = new Map(((!pRes.error && pRes.data) ? pRes.data : []).map((p) => [p.user_id, p]));
       ((!uRes.error && uRes.data) ? uRes.data : []).forEach((u) => {
@@ -4190,12 +4068,12 @@ app.get(
     const onlyBusy = req.query.busy === 'true';
     const onlyAssignable = req.query.assignable === 'true';
     const roleFilter = req.query.role && req.query.role !== 'all' ? String(req.query.role) : null;
-    const profileCols = 'user_id, full_name, business_name, category_name, age, experience_years, shop_years, education, design_software, city, state, address, partner_type, skill_level, has_tools, knows_work_completely, has_team, team_members_count, order_assign, profile_photo_url, banner_url, onboarding(ig_id, skill_level, payment_status, next_due_at), dashboard(is_online), users!inner(id, role, username, phone, created_at)';
-    let profilesRes = await supabase.from('profiles').select(`${profileCols}, verified, reference_number, kyc_status`).limit(300);
+    const profileCols = 'user_id:id, full_name, business_name, category_name, age, experience_years, shop_years, education, design_software, city, state, address, partner_type, skill_level, has_tools, knows_work_completely, has_team, team_members_count, order_assign, profile_photo_url, banner_url, onboarding(ig_id, skill_level, payment_status, next_due_at), dashboard(is_online), role, username, phone, created_at';
+    let profilesRes = await supabase.from('users').select(`${profileCols}, verified, reference_number, kyc_status`).limit(300);
     if (profilesRes.error && /verified|reference_number|order_assign|kyc_status|column|schema|42703|42P01/i.test(String(profilesRes.error.message || ''))) {
-      profilesRes = await supabase.from('profiles').select(`${profileCols}, verified`).limit(300);
+      profilesRes = await supabase.from('users').select(`${profileCols}, verified`).limit(300);
       if (profilesRes.error && /verified|column|schema|42703|42P01/i.test(String(profilesRes.error.message || ''))) {
-        profilesRes = await supabase.from('profiles').select(profileCols).limit(300);
+        profilesRes = await supabase.from('users').select(profileCols).limit(300);
       }
     }
     const profiles = db(profilesRes);
@@ -4229,7 +4107,7 @@ app.get(
 
     const list = profiles
       .map((p) => {
-        const u = p.users || {};
+        const u = p;
         const activeOrders = busyMap.get(p.user_id) || [];
         const isBusy = activeOrders.length > 0;
         return {
@@ -4575,19 +4453,19 @@ app.get(
     const soon = new Date(now.getTime() + 7 * 86400_000).toISOString();
     const rows = db(
       await supabase
-        .from('profiles')
-        .select('user_id, onboarding!inner(next_due_at, payment_status), users!inner(role, phone)')
+        .from('users')
+        .select('id, onboarding!inner(next_due_at, payment_status), role, phone')
         .eq('onboarding.payment_status', 'paid')
         .lte('onboarding.next_due_at', soon)
         .gt('onboarding.next_due_at', now.toISOString()),
     );
     let notified = 0;
     for (const r of rows) {
-      const phone = r.users?.phone;
+      const phone = r.phone;
       if (!phone) continue;
-      const amount = PLANS[r.users.role] ? PLANS[r.users.role].amountPaise / 100 : '';
+      const amount = PLANS[r.role] ? PLANS[r.role].amountPaise / 100 : '';
       const date = new Date(r.onboarding.next_due_at).toLocaleDateString('en-IN');
-      await sendSms(phone, `InteraGood: your ${r.users.role} plan (Rs ${amount}) is due on ${date}. Pay in the app to stay online.`);
+      await sendSms(phone, `InteraGood: your ${r.role} plan (Rs ${amount}) is due on ${date}. Pay in the app to stay online.`);
       notified += 1;
     }
     res.json({ success: true, due: rows.length, notified });
@@ -4606,127 +4484,4 @@ app.use((err, _req, res, _next) => {
   res.status(status).json({ success: false, message: exposeMessage ? err.message : 'Internal server error' });
 });
 
-async function ensureProfileDobSchema() {
-  if (!SUPABASE_DB_URL) {
-    console.warn('[schema] SUPABASE_DB_URL is not set; DOB migration will require SQL Editor');
-    return;
-  }
-  const pool = new pg.Pool({
-    connectionString: SUPABASE_DB_URL,
-    ssl: { rejectUnauthorized: false },
-  });
-  try {
-    await pool.query(`
-      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS date_of_birth DATE;
-      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS age INTEGER;
-      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS reference_number VARCHAR(80);
-      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS order_assign BOOLEAN NOT NULL DEFAULT FALSE;
-      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS has_tools BOOLEAN DEFAULT FALSE;
-      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS knows_work_completely BOOLEAN DEFAULT FALSE;
-      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS skill_level TEXT;
-      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS kyc_status VARCHAR(20) DEFAULT 'pending';
-      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS kyc_approved_at TIMESTAMPTZ;
-      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS kyc_rejection_reason TEXT;
-      ALTER TABLE profiles ADD COLUMN IF NOT EXISTS partner_type TEXT;
-      DO $$
-      BEGIN
-        ALTER TABLE profiles
-          ADD CONSTRAINT profiles_age_check CHECK (age IS NULL OR (age >= 18 AND age <= 120));
-      EXCEPTION
-        WHEN duplicate_object THEN NULL;
-      END $$;
-      CREATE TABLE IF NOT EXISTS kyc_verifications (
-        id TEXT PRIMARY KEY,
-        user_uuid UUID REFERENCES users(id) ON DELETE CASCADE,
-        queue_no INTEGER GENERATED BY DEFAULT AS IDENTITY,
-        role VARCHAR(20) NOT NULL CHECK (role IN ('partner', 'supplier', 'architect')),
-        ig_id VARCHAR(40),
-        username VARCHAR(60),
-        phone VARCHAR(20) NOT NULL,
-        full_name VARCHAR(120) NOT NULL,
-        date_of_birth DATE,
-        age INTEGER,
-        business_name VARCHAR(150),
-        partner_type VARCHAR(20),
-        category_id INTEGER,
-        category_name VARCHAR(120),
-        skill_level VARCHAR(30),
-        has_team BOOLEAN DEFAULT FALSE,
-        team_members_count INTEGER DEFAULT 0,
-        has_tools BOOLEAN DEFAULT FALSE,
-        knows_work_completely BOOLEAN DEFAULT FALSE,
-        experience_years INTEGER,
-        courses_completed VARCHAR(120),
-        design_software VARCHAR(120),
-        shop_years INTEGER,
-        address TEXT,
-        city VARCHAR(80),
-        state VARCHAR(80),
-        pincode VARCHAR(10),
-        latitude DOUBLE PRECISION,
-        longitude DOUBLE PRECISION,
-        profile_photo_url TEXT,
-        banner_url TEXT,
-        aadhaar_front_url TEXT DEFAULT '',
-        aadhaar_back_url TEXT DEFAULT '',
-        selfie_url TEXT DEFAULT '',
-        tools_photo_url TEXT DEFAULT '',
-        aadhaar_front_path TEXT DEFAULT '',
-        aadhaar_back_path TEXT DEFAULT '',
-        selfie_path TEXT DEFAULT '',
-        tools_photo_path TEXT DEFAULT '',
-        status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
-        meet_url TEXT DEFAULT '',
-        meet_code VARCHAR(40) DEFAULT '',
-        meet_created_by VARCHAR(80) DEFAULT '',
-        meet_created_at TIMESTAMPTZ,
-        reference_number VARCHAR(80) DEFAULT '',
-        notification_message TEXT DEFAULT '',
-        rejection_reason TEXT DEFAULT '',
-        requested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        reviewed_at TIMESTAMPTZ,
-        profile_saved_at TIMESTAMPTZ,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS category_id INTEGER;
-      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS partner_type VARCHAR(20);
-      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;
-      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;
-      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS has_tools BOOLEAN DEFAULT FALSE;
-      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS knows_work_completely BOOLEAN DEFAULT FALSE;
-      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS aadhaar_front_path TEXT DEFAULT '';
-      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS aadhaar_back_path TEXT DEFAULT '';
-      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS selfie_path TEXT DEFAULT '';
-      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS tools_photo_url TEXT DEFAULT '';
-      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS tools_photo_path TEXT DEFAULT '';
-      ALTER TABLE kyc_verifications ALTER COLUMN tools_photo_url DROP NOT NULL;
-      ALTER TABLE kyc_verifications ALTER COLUMN tools_photo_path DROP NOT NULL;
-      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS reference_number VARCHAR(80) DEFAULT '';
-      DO $$
-      BEGIN
-        IF EXISTS (
-          SELECT 1 FROM information_schema.columns
-          WHERE table_schema = 'public' AND table_name = 'kyc_verifications' AND column_name = 'order_assign'
-        ) THEN
-          UPDATE profiles p SET order_assign = kv.order_assign
-            FROM kyc_verifications kv
-            WHERE kv.user_uuid = p.user_id AND kv.status = 'approved' AND kv.order_assign IS NOT NULL;
-          ALTER TABLE kyc_verifications DROP COLUMN order_assign;
-        END IF;
-      END $$;
-      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS notification_message TEXT DEFAULT '';
-      ALTER TABLE kyc_verifications ADD COLUMN IF NOT EXISTS profile_saved_at TIMESTAMPTZ;
-      CREATE INDEX IF NOT EXISTS idx_kyc_verifications_status_queue ON kyc_verifications (status, requested_at ASC, queue_no ASC);
-      CREATE INDEX IF NOT EXISTS idx_kyc_verifications_user ON kyc_verifications (user_uuid, phone);
-      NOTIFY pgrst, 'reload schema';
-    `);
-    console.log('[schema] DOB, reference_number, and kyc_verifications verified');
-  } catch (err) {
-    console.error('[schema] Could not apply DOB migration:', err.message);
-  } finally {
-    await pool.end();
-  }
-}
-
-await ensureProfileDobSchema();
 app.listen(PORT, '0.0.0.0', () => console.log(`[interagood-backend] listening on port ${PORT}`));
