@@ -584,10 +584,13 @@ app.get(
   }),
 );
 
+const signupOtpRequired = process.env.SIGNUP_OTP_REQUIRED === 'true';
+app.get('/api/signup-settings', (_req, res) => res.set('Cache-Control', 'no-store').json({ otpRequired: signupOtpRequired }));
+
 const registerSchema = z.object({
   role: z.enum(SIGNUP_ROLES),
   phone: phoneSchema,
-  otpToken: z.string().min(1, 'Verify your mobile number first'),
+  otpToken: z.string().optional(),
   termsAccepted: z.literal(true, { error: 'Please accept the Privacy Policy and Terms & Conditions' }),
   username: z.string().trim().min(3).max(60),
   password: z.string().min(6).max(100),
@@ -598,7 +601,7 @@ app.post(
   authLimiter,
   wrap(async (req, res) => {
     const body = parse(registerSchema, req.body);
-    {
+    if (signupOtpRequired) {
       try {
         const payload = jwt.verify(body.otpToken, JWT_SECRET);
         if (payload.typ !== 'phone_verified' || payload.phone !== body.phone) throw new Error();
