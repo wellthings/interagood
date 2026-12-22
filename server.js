@@ -2150,7 +2150,6 @@ app.patch(
       if (targetUuid) {
         const profileUpdate = await supabase.from('users').update({
           kyc_status: 'rejected',
-          rejection_expires_at: new Date(Date.now() + 60_000).toISOString(),
           kyc_rejection_reason: body.rejection_reason || 'Documents rejected. Please re-upload clear photos and submit for verification again.',
           updated_at: now,
         }).eq('id', targetUuid);
