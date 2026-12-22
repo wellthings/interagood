@@ -1,7 +1,13 @@
 BEGIN;
 LOCK TABLE public.profiles, public.payment_transactions, public.onboarding, public.users IN SHARE ROW EXCLUSIVE MODE;
-ALTER TABLE public.users ADD COLUMN IF NOT EXISTS restricted_until timestamptz,
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS email varchar(150),
+  ADD COLUMN IF NOT EXISTS restricted_until timestamptz,
   ADD COLUMN IF NOT EXISTS payment_status text NOT NULL DEFAULT 'unpaid';
+DO $$ BEGIN
+  IF EXISTS (SELECT FROM public.profiles p LEFT JOIN public.users u ON u.id=p.user_id
+    WHERE u.id IS NULL OR p.kyc_status IS DISTINCT FROM 'approved' OR u.kyc_status IS DISTINCT FROM 'approved')
+  THEN RAISE EXCEPTION 'Reconcile unmatched or unapproved profiles before removing profiles'; END IF;
+END $$;
 UPDATE public.users u SET restricted_until=p.restricted_until, email=coalesce(u.email,p.email)
 FROM public.profiles p WHERE p.user_id=u.id;
 UPDATE public.users u SET payment_status=o.payment_status FROM public.onboarding o WHERE o.user_id=u.id;
