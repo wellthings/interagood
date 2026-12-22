@@ -997,9 +997,9 @@ const calculateAgeFromDob = (dobValue) => {
   return age >= 0 && age <= 120 ? age : null;
 };
 
+const supplierBusinessName = z.string().trim().min(2).max(150);
 const profileBase = {
   full_name: z.string().trim().min(2).max(120),
-  business_name: z.string().trim().min(2).max(150),
   date_of_birth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Enter a valid date of birth'),
   address: z.string().trim().min(3).max(300),
   city: z.string().trim().min(2).max(80),
@@ -1014,7 +1014,7 @@ const categoryPick = { category_id: z.coerce.number().int().positive() };
 const skillLevel = z.string().trim().transform((v) => v.toLowerCase()).pipe(z.enum(['new', 'intermediate', 'experienced']));
 const setupSchemas = {
   supplier: z.object({
-    ...profileBase, ...categoryPick,
+    ...profileBase, ...categoryPick, business_name: supplierBusinessName,
     shop_years: z.coerce.number().int().min(0).max(100).default(0),
   }),
   partner: z.object({
@@ -1896,7 +1896,7 @@ const draftSchema = kycRequestSchema.omit({
 });
 app.put('/api/users/:uuid/kyc-draft', auth, wrap(async (req, res) => {
   const user = await getUser(req.params.uuid);
-  const fields = parse(user.role === 'architect' ? draftSchema.extend({ gender: z.enum(['male', 'female']) }) : draftSchema, req.body);
+  const fields = parse(user.role === 'architect' ? draftSchema.extend({ gender: z.enum(['male', 'female']) }) : user.role === 'supplier' ? draftSchema.extend({ business_name: supplierBusinessName }) : draftSchema, req.body);
   const row = { ...fields, id: 'kyc_' + user.id, user_uuid: user.id, phone: user.phone,
     role: user.role, username: user.username, status: 'pending', submitted: false };
   const result = await supabase.from('kyc_verifications').insert(row);
@@ -1919,7 +1919,7 @@ app.post(
     if (user.role === 'partner' && user.restricted_until && new Date(user.restricted_until).getTime() > Date.now()) {
       throw new HttpError(403, 'Aapke 7 din abhi poore nahi hue hain. 7 din baad hi aap dobara apply kar sakte hain.');
     }
-    const body = parse(user.role === 'architect' ? kycRequestSchema.extend({ gender: z.enum(['male', 'female']) }) : kycRequestSchema, req.body);
+    const body = parse(user.role === 'architect' ? kycRequestSchema.extend({ gender: z.enum(['male', 'female']) }) : user.role === 'supplier' ? kycRequestSchema.extend({ business_name: supplierBusinessName }) : kycRequestSchema, req.body);
     const dob = body.date_of_birth || user.date_of_birth || null;
     const calcAge = body.age != null ? body.age : (dob ? calculateAgeFromDob(dob) : null);
     if (calcAge !== null && calcAge < 18) {
