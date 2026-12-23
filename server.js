@@ -3236,6 +3236,7 @@ const updateAssignmentsMeta = (mutator) => {
     }
     if (up.error) {
       console.error("[assignments_meta] upload error:", up.error.message);
+      throw new HttpError(503, "Could not save assignment changes. Please retry.");
     }
     return next;
   });
@@ -3481,7 +3482,7 @@ app.get(
       loadAssignmentsMeta(),
       supabase
         .from('order_assignments')
-        .select('id, order_id, work_type, status, partner_id, assigned_at')
+        .select('id, order_id, work_type, status, partner_id, assigned_at, client_confirmed_at')
         .in('order_id', orderIds),
       supabase
         .from('order_items')
@@ -3538,6 +3539,8 @@ app.get(
           accepted,
           is_combo: !!m.is_combo,
           assigned_pro: pro,
+          completion_requested_at: eff === "in_progress" ? m.completion_requested_at || null : null,
+          client_confirmed_at: a.client_confirmed_at,
           accepted_at: accepted ? (m.accepted_at || null) : null,
         };
       });
@@ -3559,6 +3562,30 @@ app.get(
     });
 
     res.json({ success: true, data: enriched });
+  }),
+);
+
+app.post(
+  '/api/client/orders/:id/assignments/:assignmentId/confirm-completion',
+  publicLimiter,
+  wrap(async (req, res) => {
+    const client = await getClient(req);
+    const orderId = parse(z.string().uuid(), req.params.id);
+    const assignmentId = parse(z.string().uuid(), req.params.assignmentId);
+    const order = db(await supabase.from('cart_requests').select('status').eq('id', orderId).eq('client_id', client.id).maybeSingle());
+    if (!order) throw new HttpError(404, 'Order not found');
+    const assignment = db(await supabase.from('order_assignments').select('partner_id,status,assigned_at,client_confirmed_at')
+      .eq('id', assignmentId).eq('order_id', orderId).maybeSingle());
+    const meta = await loadAssignmentsMeta();
+    const entry = meta[assignmentId] || {};
+    if (!assignment?.partner_id || order.status === 'cancelled' || meta._orders?.[orderId]?.cancelled || entry.cancelled_by_client) throw new HttpError(409, 'Assignment unavailable.');
+    if (assignment.client_confirmed_at) return res.json({ success: true });
+    if (!entry.completion_requested_at || getEffectiveAssignStatus(assignment, entry) !== 'in_progress' || (entry.target_partner_id && entry.target_partner_id !== assignment.partner_id)) throw new HttpError(409, 'No pending completion request.');
+    const updated = db(await supabase.from('order_assignments').update({ client_confirmed_at: new Date().toISOString() })
+      .eq('id', assignmentId).eq('partner_id', assignment.partner_id).eq('assigned_at', assignment.assigned_at)
+      .eq('status', assignment.status).select('id').maybeSingle());
+    if (!updated) throw new HttpError(409, 'Assignment changed. Refresh your orders.');
+    res.json({ success: true });
   }),
 );
 
@@ -3647,7 +3674,7 @@ app.get(
     const rows = db(
       await supabase
         .from('order_assignments')
-        .select('id, order_id, work_type, partner_id, status, assigned_at, created_at')
+        .select('id, order_id, work_type, partner_id, status, assigned_at, created_at, client_confirmed_at')
         .eq('partner_id', req.params.uuid)
         .order('created_at', { ascending: false })
         .limit(100),
@@ -3686,7 +3713,7 @@ app.get(
           order_code: ord?.order_code || null, order_no: ord?.order_no || null,
           order_created_at: ord?.created_at || r.created_at,
           client_name: cl?.name || ord?.client_name || "Interagood Client",
-          ...(eff === "in_progress" ? { client_phone: cl?.phone || ord?.client_phone || "", completion_requested_at: m.completion_requested_at || null } : {}),
+          ...(eff === "in_progress" ? { client_phone: cl?.phone || ord?.client_phone || "", completion_requested_at: m.completion_requested_at || null, client_confirmed_at: r.client_confirmed_at } : {}),
           location_name: ord?.location_name || 'Client Site',
           latitude: ord?.latitude ?? null,
           longitude: ord?.longitude ?? null,
@@ -3732,7 +3759,15 @@ app.patch(
 
     const now = new Date().toISOString();
 
-    if (rawBody.status === 'completion_requested' || rawBody.status === 'completed') {
+    if (rawBody.status === 'completed') {
+      const finished = db(await supabase.rpc('finish_confirmed_assignment', {
+        p_order: existing.order_id, p_assignment: existing.id, p_partner: req.params.uuid,
+      }));
+      if (!finished) throw new HttpError(409, 'Client confirmation is required.');
+      return res.json({ success: true, status: 'completed' });
+    }
+    if (existing.status === 'completed') throw new HttpError(409, 'Assignment already completed.');
+    if (rawBody.status === 'completion_requested') {
       await updateAssignmentsMeta((meta) => {
         const entry = meta[existing.id] || {};
         if (getEffectiveAssignStatus(existing, entry) !== 'in_progress' || meta._orders?.[existing.order_id]?.cancelled || entry.cancelled_by_client || (entry.target_partner_id && entry.target_partner_id !== user.id)) {
