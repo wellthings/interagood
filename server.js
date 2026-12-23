@@ -3012,7 +3012,7 @@ const clientSignupSchema = z.object({
   name: z.string().trim().min(2).max(80),
   phone: phoneSchema,
   otpToken: z.string().optional(),
-  location_name: z.string().trim().min(2).max(500),
+  location_name: z.string().trim().min(2).max(500).optional(),
   latitude: z.number().min(-90).max(90).optional(),
   longitude: z.number().min(-180).max(180).optional(),
 });
@@ -3038,9 +3038,7 @@ app.post(
           {
             name: b.name,
             phone: b.phone,
-            location_name: b.location_name,
-            latitude: b.latitude ?? null,
-            longitude: b.longitude ?? null,
+            ...(b.location_name ? { location_name: b.location_name, latitude: b.latitude ?? null, longitude: b.longitude ?? null } : {}),
             updated_at: new Date().toISOString(),
           },
           { onConflict: 'phone' },
