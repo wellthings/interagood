@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import agora from 'agora-token';
 import { registerVideoCalls } from './video-calls.js';
 import crypto from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -3508,7 +3509,7 @@ app.get(
     const proMap = new Map();
     if (proIds.length) {
       const [uRes, pRes] = await Promise.all([
-        supabase.from("users").select("id, role, username, phone").in("id", proIds),
+        supabase.from("users").select("id, role, username, phone, profile_photo_url").in("id", proIds),
         supabase.from("users").select("user_id:id, business_name, full_name").in("id", proIds),
       ]);
       const profByUser = new Map(((!pRes.error && pRes.data) ? pRes.data : []).map((p) => [p.user_id, p]));
@@ -3519,6 +3520,7 @@ app.get(
           username: u.username || "",
           business_name: p.business_name || p.full_name || u.username || "",
           phone: u.phone || "",
+          profile_photo_url: u.profile_photo_url || null,
         });
       });
     }
@@ -3940,6 +3942,70 @@ app.post(
       .single();
     if (error) throw new HttpError(500, error.message);
     res.status(201).json({ success: true, data });
+  }),
+);
+
+app.post(
+  '/api/assignments/:id/video-call',
+  messageAuth,
+  wrap(async (req, res) => {
+    const actor = await messageActor(req);
+    const row = await messageAssignment(req.params.id, actor);
+    const { video } = parse(z.object({ video: z.boolean().optional() }), req.body);
+    const { AGORA_APP_ID: appId, AGORA_APP_CERTIFICATE: certificate } = process.env;
+    if (!appId || !certificate) throw new HttpError(503, 'Video calling is not configured.');
+    // End any existing non-ended calls for this assignment
+    await supabase.from('assignment_video_calls').update({ status: 'ended' }).eq('assignment_id', req.params.id).neq('status', 'ended');
+    const uid = actor.role === 'client' ? 1 : 2;
+    const now = new Date().toISOString();
+    const expires_at = new Date(Date.now() + 3600000).toISOString();
+    const { data, error } = await supabase
+      .from('assignment_video_calls')
+      .insert({ assignment_id: req.params.id, client_id: row.client_id, partner_id: row.partner_id, caller: actor.role, status: 'ringing', expires_at })
+      .select('id,assignment_id,client_id,partner_id,caller,status,expires_at')
+      .single();
+    if (error) throw new HttpError(500, error.message);
+    const ttl = 300;
+    const token = agora.RtcTokenBuilder.buildTokenWithUid(appId, certificate, data.id, uid, agora.RtcRole.PUBLISHER, ttl, ttl);
+    res.json({ success: true, call: data, appId, channel: data.id, uid, token, isVideo: !!video });
+  }),
+);
+
+app.post(
+  '/api/assignments/:id/video-call/:action',
+  messageAuth,
+  wrap(async (req, res) => {
+    const actor = await messageActor(req);
+    const action = parse(z.enum(['accept', 'end', 'token']), req.params.action);
+    const id = parse(z.string().uuid(), req.body.call_id);
+    const now = new Date().toISOString();
+    const fields = 'id,assignment_id,client_id,partner_id,caller,status,expires_at';
+    const table = () => supabase.from('assignment_video_calls');
+    const call = db(await table().select(fields).eq('id', id).eq('assignment_id', req.params.id).maybeSingle());
+    if (!call) throw new HttpError(404, 'Call not found');
+    if (actor.role === 'partner' && call.partner_id !== actor.id) throw new HttpError(403, 'Not your call');
+    if (actor.role === 'client' && call.client_id !== actor.id) throw new HttpError(403, 'Not your call');
+    if (action === 'end') {
+      db(await table().update({ status: 'ended' }).eq('id', id));
+      return res.json({ success: true });
+    }
+    if (action === 'accept') {
+      if (call.caller === actor.role) throw new HttpError(403, 'Only the recipient can answer.');
+      if (call.status !== 'ringing') throw new HttpError(409, 'Call is not ringing.');
+      const updated = db(await table().update({ status: 'active', expires_at: new Date(Date.now() + 3600000).toISOString() })
+        .eq('id', id).eq('status', 'ringing').gt('expires_at', now).select(fields).maybeSingle());
+      if (!updated) throw new HttpError(409, 'Call is no longer ringing.');
+      return res.json({ success: true, call: updated });
+    }
+    if (action === 'token') {
+      if (call.status !== 'active' && call.status !== 'ringing') throw new HttpError(409, 'Call is not active.');
+      const { AGORA_APP_ID: appId, AGORA_APP_CERTIFICATE: certificate } = process.env;
+      if (!appId || !certificate) throw new HttpError(503, 'Video calling is not configured.');
+      const uid = actor.role === 'client' ? 1 : 2;
+      const ttl = Math.max(1, Math.min(300, Math.floor((Date.parse(call.expires_at) - Date.now()) / 1000)));
+      const freshToken = agora.RtcTokenBuilder.buildTokenWithUid(appId, certificate, call.id, uid, agora.RtcRole.PUBLISHER, ttl, ttl);
+      res.set('Cache-Control', 'no-store').json({ appId, channel: call.id, uid, token: freshToken });
+    }
   }),
 );
 
