@@ -3259,7 +3259,7 @@ const loadOrdersAndItemsForAssignments = async (assignments) => {
   const [ordRes, itemRes] = await Promise.all([
     supabase
       .from("cart_requests")
-      .select("id, client_id, order_no, status, client_name, client_phone, location_name, latitude, longitude, items, created_at")
+      .select("id, client_id, order_code, order_no, status, client_name, client_phone, location_name, latitude, longitude, items, created_at")
       .in("id", orderIds),
     supabase
       .from("order_items")
@@ -3354,7 +3354,7 @@ const loadBusyAssignmentsMap = async (metaOverride) => {
     const summary = {
       assignment_id: r.id,
       order_id: r.order_id,
-      order_no: ord?.order_no || null,
+      order_code: ord?.order_code || null, order_no: ord?.order_no || null,
       client_name: cl?.name || ord?.client_name || "Client",
       client_phone: cl?.phone || ord?.client_phone || "",
       location_name: ord?.location_name || "-",
@@ -3433,7 +3433,7 @@ app.post(
           items: b.items,
           quote_details: b.quote_details ?? null,
         })
-        .select('id, order_no')
+        .select('id, order_code, order_no')
         .single(),
     );
     // one assignment placeholder per work type initially; admin can assign individually per unit or merge/combo assign
@@ -3455,7 +3455,7 @@ app.post(
     ).error;
     if (itemsError) console.error('[order_items]', itemsError.message);
     await supabase.from('client_carts').delete().eq('client_id', client.id);
-    res.status(201).json({ success: true, order_no: order.order_no, message: 'Order placed. Our partner will contact you shortly.' });
+    res.status(201).json({ success: true, order_code: order.order_code, order_no: order.order_no, message: 'Order placed. Our partner will contact you shortly.' });
   }),
 );
 
@@ -3468,7 +3468,7 @@ app.get(
     const rows = db(
       await supabase
         .from('cart_requests')
-        .select('id, order_no, client_name, client_phone, location_name, items, quote_details, status, created_at')
+        .select('id, order_code, order_no, client_name, client_phone, location_name, items, quote_details, status, created_at')
         .eq('client_id', client.id)
         .order('created_at', { ascending: false })
         .limit(30),
@@ -3683,7 +3683,7 @@ app.get(
           id: r.id,
           contract_id: 'CTR-' + String(r.id).slice(0, 8).toUpperCase(),
           order_id: r.order_id,
-          order_no: ord?.order_no || null,
+          order_code: ord?.order_code || null, order_no: ord?.order_no || null,
           order_created_at: ord?.created_at || r.created_at,
           client_name: cl?.name || ord?.client_name || "Interagood Client",
           client_phone: cl?.phone || ord?.client_phone || "",
@@ -3956,12 +3956,12 @@ app.get(
     let query = supabase
         .from('cart_requests')
         .select(
-          'id, order_no, status, client_name, client_phone, location_name, latitude, longitude, items, quote_details, created_at, clients(id, name, phone), order_assignments(id, work_type, status, partner_id, assigned_at), order_items(id, assignment_id, work_type, work_unit, requirement_type)',
+          'id, order_code, order_no, status, client_name, client_phone, location_name, latitude, longitude, items, quote_details, created_at, order_assignment_history(member_name,member_role,work_type,assigned_at), clients(id, name, phone), order_assignments(id, work_type, status, partner_id, assigned_at), order_items(id, assignment_id, work_type, work_unit, requirement_type)',
         );
     if (req.query.order_id !== undefined) {
-      const match = /^(?:IG-|#)?([1-9]\d{0,18})$/i.exec(String(req.query.order_id).trim());
-      if (!match || BigInt(match[1]) > 9223372036854775807n) throw new HttpError(400, 'Enter a valid order ID, such as IG-123.');
-      query = query.eq('order_no', match[1]);
+      const code = String(req.query.order_id).trim().toUpperCase();
+      if (!/^O[A-Z0-9]{12}[0-9]{2}$/.test(code)) throw new HttpError(400, 'Enter the 15-character order ID.');
+      query = query.eq('order_code', code);
     }
     const rows = db(await query.order('created_at', { ascending: false }).limit(200));
 
