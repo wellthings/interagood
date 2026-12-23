@@ -3,7 +3,7 @@ import { z } from 'zod';
 
 export function registerVideoCalls(app, { supabase, auth, getClient, loadAssignmentsMeta, getEffectiveAssignStatus, wrap, db, parse, HttpError }) {
   const table = () => supabase.from('assignment_video_calls');
-  const fields = 'id,assignment_id,client_id,partner_id,caller,status,expires_at';
+  const fields = 'id,assignment_id,client_id,partner_id,caller,status,expires_at,media_type';
   const uuid = (value) => parse(z.string().uuid(), value);
   const credentials = () => {
     const { AGORA_APP_ID: appId, AGORA_APP_CERTIFICATE: certificate } = process.env;
@@ -38,10 +38,11 @@ export function registerVideoCalls(app, { supabase, auth, getClient, loadAssignm
     }));
     app.post(path, ...middleware, wrap(async (req, res) => {
       const actor = await actorId(req);
+      const mediaType = parse(z.enum(['audio', 'video']).default('video'), req.body.media_type);
       credentials();
       const row = await assignment(uuid(req.body.assignment_id), role, actor);
       db(await table().update({ status: 'ended' }).neq('status','ended').lte('expires_at', new Date().toISOString()));
-      const result = await table().insert({ assignment_id: row.id, client_id: row.cart_requests.client_id, partner_id: row.partner_id, caller: role }).select(fields).single();
+      const result = await table().insert({ assignment_id: row.id, client_id: row.cart_requests.client_id, partner_id: row.partner_id, caller: role, media_type: mediaType }).select(fields).single();
       if (result.error?.code === '23505') throw new HttpError(409, 'A participant is already in a call.');
       res.json({ call: db(result) });
     }));
