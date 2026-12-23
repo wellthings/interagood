@@ -3953,15 +3953,17 @@ app.get(
   adminApiLimiter,
   wrap(async (req, res) => {
     await getAdmin(req);
-    const rows = db(
-      await supabase
+    let query = supabase
         .from('cart_requests')
         .select(
           'id, order_no, status, client_name, client_phone, location_name, latitude, longitude, items, quote_details, created_at, clients(id, name, phone), order_assignments(id, work_type, status, partner_id, assigned_at), order_items(id, assignment_id, work_type, work_unit, requirement_type)',
-        )
-        .order('created_at', { ascending: false })
-        .limit(200),
-    );
+        );
+    if (req.query.order_id !== undefined) {
+      const match = /^(?:IG-|#)?([1-9]\d{0,18})$/i.exec(String(req.query.order_id).trim());
+      if (!match || BigInt(match[1]) > 9223372036854775807n) throw new HttpError(400, 'Enter a valid order ID, such as IG-123.');
+      query = query.eq('order_no', match[1]);
+    }
+    const rows = db(await query.order('created_at', { ascending: false }).limit(200));
 
     const meta = await loadAssignmentsMeta();
     const assigneeIds = [...new Set(
