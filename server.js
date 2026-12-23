@@ -3686,7 +3686,6 @@ app.get(
           order_code: ord?.order_code || null, order_no: ord?.order_no || null,
           order_created_at: ord?.created_at || r.created_at,
           client_name: cl?.name || ord?.client_name || "Interagood Client",
-          client_phone: cl?.phone || ord?.client_phone || "",
           location_name: ord?.location_name || 'Client Site',
           latitude: ord?.latitude ?? null,
           longitude: ord?.longitude ?? null,
