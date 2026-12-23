@@ -18,6 +18,7 @@ export function registerVideoCalls(app, { supabase, auth, getClient, loadAssignm
     if (!row) throw new HttpError(404, 'Assignment not found.');
     const meta = await loadAssignmentsMeta();
     const entry = meta[id] || {};
+    if (getEffectiveAssignStatus(row, entry) !== 'in_progress') throw new HttpError(409, 'Contact tools open after the professional accepts this order.');
     if (!row.partner_id || ['closed','cancelled'].includes(row.cart_requests.status) || entry.cancelled_by_client ||
         meta._orders?.[row.order_id]?.cancelled || getEffectiveAssignStatus(row, entry) !== 'in_progress') {
       throw new HttpError(409, 'Video calls require an accepted assignment.');

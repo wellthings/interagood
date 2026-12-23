@@ -3045,7 +3045,7 @@ app.post(
           },
           { onConflict: 'phone' },
         )
-        .select('id, name, phone, location_name, latitude, longitude, created_at, updated_at')
+        .select('id, name, phone, location_name, latitude, longitude, profile_photo_url, created_at, updated_at')
         .single(),
     );
     res.status(201).json({ success: true, token: clientToken(client.id), client });
@@ -3069,7 +3069,7 @@ app.post(
     const client = db(
       await supabase
         .from('clients')
-        .select('id, name, phone, location_name, latitude, longitude, created_at, updated_at')
+        .select('id, name, phone, location_name, latitude, longitude, profile_photo_url, created_at, updated_at')
         .eq('phone', b.phone)
         .maybeSingle(),
     );
@@ -3090,7 +3090,7 @@ const getClient = async (req) => {
   } catch {
     throw new HttpError(401, 'Please sign up to send your request');
   }
-  const rows = db(await supabase.from('clients').select('id, name, phone, location_name, latitude, longitude, created_at, updated_at').eq('id', id).limit(1));
+  const rows = db(await supabase.from('clients').select('id, name, phone, location_name, latitude, longitude, profile_photo_url, created_at, updated_at').eq('id', id).limit(1));
   if (!rows.length) throw new HttpError(401, 'Please sign up to send your request');
   return rows[0];
 };
@@ -3115,23 +3115,40 @@ app.patch(
       location_name: z.string().trim().min(2).max(500).optional(),
       latitude: z.number().min(-90).max(90).nullable().optional(),
       longitude: z.number().min(-180).max(180).nullable().optional(),
+      profile_photo_url: z.string().url().nullish().or(z.literal('')),
     }), req.body);
     const patch = { updated_at: new Date().toISOString() };
     if (b.name !== undefined) patch.name = b.name;
     if (b.location_name !== undefined) patch.location_name = b.location_name;
     if (b.latitude !== undefined) patch.latitude = b.latitude;
     if (b.longitude !== undefined) patch.longitude = b.longitude;
+    if (b.profile_photo_url !== undefined) patch.profile_photo_url = b.profile_photo_url || null;
     const updated = db(
       await supabase
         .from('clients')
         .update(patch)
         .eq('id', client.id)
-        .select('id, name, phone, location_name, latitude, longitude, created_at, updated_at')
+        .select('id, name, phone, location_name, latitude, longitude, profile_photo_url, created_at, updated_at')
         .single(),
     );
     res.json({ success: true, client: updated });
   }),
 );
+
+app.post('/api/client/profile-photo', publicLimiter, wrap(async (req, res) => {
+  const client = await getClient(req);
+  const type = String(req.headers['content-type'] || '').split(';')[0].toLowerCase();
+  const ext = UPLOAD_TYPES[type];
+  if (!['jpg','png','webp','heic'].includes(ext) || !Buffer.isBuffer(req.body) || !req.body.length || req.body.length > 8 * 1024 * 1024) {
+    throw new HttpError(400, 'Choose a JPG, PNG, WEBP, or HEIC photo under 8 MB.');
+  }
+  const path = 'user_media/client-profile/' + client.id + '-' + Date.now() + '.' + ext;
+  const { error } = await supabase.storage.from(STORAGE_BUCKET).upload(path, req.body, { contentType:type });
+  if (error) throw new HttpError(500, 'Profile photo upload failed.');
+  const url = publicUrl(path, STORAGE_BUCKET);
+  db(await supabase.from('clients').update({ profile_photo_url:url, updated_at:new Date().toISOString() }).eq('id', client.id));
+  res.status(201).json({ success:true, url });
+}));
 
 app.get(
   '/api/client/cart',
@@ -3275,7 +3292,7 @@ const loadOrdersAndItemsForAssignments = async (assignments) => {
   const clientIds = [...new Set(orders.map((o) => o.client_id).filter(Boolean))];
   const clientMap = new Map();
   if (clientIds.length) {
-    const clRes = await supabase.from("clients").select("id, name, phone").in("id", clientIds);
+    const clRes = await supabase.from("clients").select("id, name, phone, profile_photo_url").in("id", clientIds);
     if (!clRes.error && Array.isArray(clRes.data)) {
       clRes.data.forEach((c) => clientMap.set(c.id, c));
     }
@@ -3520,6 +3537,7 @@ app.get(
           username: u.username || "",
           business_name: p.business_name || p.full_name || u.username || "",
           phone: u.phone || "",
+          full_name: p.full_name || "",
           profile_photo_url: u.profile_photo_url || null,
         });
       });
@@ -3716,6 +3734,7 @@ app.get(
           order_code: ord?.order_code || null, order_no: ord?.order_no || null,
           order_created_at: ord?.created_at || r.created_at,
           client_name: cl?.name || ord?.client_name || "Interagood Client",
+          client_profile_photo_url: cl?.profile_photo_url || null,
           ...(eff === "in_progress" ? { client_phone: cl?.phone || ord?.client_phone || "", completion_requested_at: m.completion_requested_at || null, client_confirmed_at: r.client_confirmed_at } : {}),
           location_name: ord?.location_name || 'Client Site',
           latitude: ord?.latitude ?? null,
@@ -3904,11 +3923,13 @@ const messageActor = async (req) => {
 const messageAssignment = async (assignmentId, actor) => {
   const row = db(await supabase
     .from('order_assignments')
-    .select('id,client_id,partner_id,status')
+    .select('id,client_id,partner_id,status,order_id')
     .eq('id', assignmentId).maybeSingle());
   if (!row) throw new HttpError(404, 'Assignment not found');
   if (actor.role === 'partner' && row.partner_id !== actor.id) throw new HttpError(403, 'Not your assignment');
   if (actor.role === 'client' && row.client_id !== actor.id) throw new HttpError(403, 'Not your assignment');
+  const meta = await loadAssignmentsMeta();
+  if (getEffectiveAssignStatus(row, meta[assignmentId] || {}) !== 'in_progress') throw new HttpError(409, 'Contact tools open after the professional accepts this order.');
   return row;
 };
 
@@ -3954,8 +3975,8 @@ app.post(
     const { video } = parse(z.object({ video: z.boolean().optional() }), req.body);
     const { AGORA_APP_ID: appId, AGORA_APP_CERTIFICATE: certificate } = process.env;
     if (!appId || !certificate) throw new HttpError(503, 'Video calling is not configured.');
-    // End any existing non-ended calls for this assignment
-    await supabase.from('assignment_video_calls').update({ status: 'ended' }).eq('assignment_id', req.params.id).neq('status', 'ended');
+    const oldCalls = await supabase.from('assignment_video_calls').select('id,client_id,partner_id').neq('status','ended');
+    if (!oldCalls.error && oldCalls.data.some((c) => c.client_id === row.client_id || c.partner_id === row.partner_id)) throw new HttpError(409, 'A participant is already in a call.');
     const uid = actor.role === 'client' ? 1 : 2;
     const now = new Date().toISOString();
     const expires_at = new Date(Date.now() + 3600000).toISOString();
@@ -3985,6 +4006,8 @@ app.post(
     if (!call) throw new HttpError(404, 'Call not found');
     if (actor.role === 'partner' && call.partner_id !== actor.id) throw new HttpError(403, 'Not your call');
     if (actor.role === 'client' && call.client_id !== actor.id) throw new HttpError(403, 'Not your call');
+    const assignment = await messageAssignment(req.params.id, actor);
+    if (assignment.partner_id !== call.partner_id || assignment.client_id !== call.client_id) throw new HttpError(409, 'Assignment changed.');
     if (action === 'end') {
       db(await table().update({ status: 'ended' }).eq('id', id));
       return res.json({ success: true });
