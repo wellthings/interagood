@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { registerVideoCalls } from './video-calls.js';
 import crypto from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import express from 'express';
@@ -3862,6 +3863,83 @@ app.patch(
     }
 
     res.json({ success: true, status, accepted: status === "in_progress" || status === "completed", returned_to: 'client' });
+  }),
+);
+
+registerVideoCalls(app, { supabase, auth, getClient, loadAssignmentsMeta, getEffectiveAssignStatus, wrap, db, parse, HttpError });
+
+// ---------- in-app chat messages between client and partner for an assignment ----------
+const messageAuth = (req, _res, next) => {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return next(new HttpError(401, 'Missing token'));
+  let payload;
+  try {
+    payload = jwt.verify(token, JWT_SECRET);
+  } catch {
+    return next(new HttpError(401, 'Invalid or expired token'));
+  }
+  if (payload.typ === 'access') {
+    req.authRole = 'partner';
+    req.auth = payload;
+    return next();
+  }
+  if (payload.typ === 'client') {
+    req.authRole = 'client';
+    req.clientTokenSub = payload.sub;
+    return next();
+  }
+  return next(new HttpError(401, 'Invalid token type'));
+};
+
+const messageActor = async (req) => {
+  if (req.authRole === 'partner') return { id: req.auth.sub, role: 'partner' };
+  const rows = db(await supabase.from('clients').select('id').eq('id', req.clientTokenSub).limit(1));
+  if (!rows.length) throw new HttpError(401, 'Client not found');
+  return { id: rows[0].id, role: 'client' };
+};
+
+const messageAssignment = async (assignmentId, actor) => {
+  const row = db(await supabase
+    .from('order_assignments')
+    .select('id,client_id,partner_id,status')
+    .eq('id', assignmentId).maybeSingle());
+  if (!row) throw new HttpError(404, 'Assignment not found');
+  if (actor.role === 'partner' && row.partner_id !== actor.id) throw new HttpError(403, 'Not your assignment');
+  if (actor.role === 'client' && row.client_id !== actor.id) throw new HttpError(403, 'Not your assignment');
+  return row;
+};
+
+app.get(
+  '/api/assignments/:id/messages',
+  messageAuth,
+  wrap(async (req, res) => {
+    const actor = await messageActor(req);
+    await messageAssignment(req.params.id, actor);
+    const { data, error } = await supabase
+      .from('order_messages')
+      .select('id,sender_id,sender_role,message,created_at,read_at')
+      .eq('assignment_id', req.params.id)
+      .order('created_at', { ascending: true });
+    if (error) throw new HttpError(500, error.message);
+    res.json({ success: true, data: data || [] });
+  }),
+);
+
+app.post(
+  '/api/assignments/:id/messages',
+  messageAuth,
+  wrap(async (req, res) => {
+    const actor = await messageActor(req);
+    await messageAssignment(req.params.id, actor);
+    const { message } = parse(z.object({ message: z.string().trim().min(1).max(2000) }), req.body);
+    const { data, error } = await supabase
+      .from('order_messages')
+      .insert({ assignment_id: req.params.id, sender_id: actor.id, sender_role: actor.role, message })
+      .select('id,sender_id,sender_role,message,created_at,read_at')
+      .single();
+    if (error) throw new HttpError(500, error.message);
+    res.status(201).json({ success: true, data });
   }),
 );
 
