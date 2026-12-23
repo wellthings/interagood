@@ -3686,6 +3686,7 @@ app.get(
           order_code: ord?.order_code || null, order_no: ord?.order_no || null,
           order_created_at: ord?.created_at || r.created_at,
           client_name: cl?.name || ord?.client_name || "Interagood Client",
+          ...(eff === "in_progress" ? { client_phone: cl?.phone || ord?.client_phone || "", completion_requested_at: m.completion_requested_at || null } : {}),
           location_name: ord?.location_name || 'Client Site',
           latitude: ord?.latitude ?? null,
           longitude: ord?.longitude ?? null,
@@ -3706,7 +3707,7 @@ app.patch(
   '/api/users/:uuid/orders/:assignmentId',
   auth,
   wrap(async (req, res) => {
-    const rawBody = parse(z.object({ status: z.enum(['pending', 'accepted', 'in_progress', 'completed', 'declined']) }), req.body);
+    const rawBody = parse(z.object({ status: z.enum(['pending', 'accepted', 'in_progress', 'completed', 'completion_requested', 'declined']) }), req.body);
     const user = await getUser(req.params.uuid);
 
     const existing = db(
@@ -3730,6 +3731,18 @@ app.patch(
     }
 
     const now = new Date().toISOString();
+
+    if (rawBody.status === 'completion_requested' || rawBody.status === 'completed') {
+      await updateAssignmentsMeta((meta) => {
+        const entry = meta[existing.id] || {};
+        if (getEffectiveAssignStatus(existing, entry) !== 'in_progress' || meta._orders?.[existing.order_id]?.cancelled || entry.cancelled_by_client || (entry.target_partner_id && entry.target_partner_id !== user.id)) {
+          throw new HttpError(409, 'Only an accepted assignment can request completion.');
+        }
+        meta[existing.id] = { ...entry, completion_requested_at: entry.completion_requested_at || now };
+        return meta;
+      });
+      return res.json({ success: true, status: 'in_progress', completion_requested: true });
+    }
 
     if (rawBody.status === 'declined') {
       db(
@@ -4001,6 +4014,7 @@ app.get(
         return {
           ...a,
           effective_status: eff,
+          completion_requested_at: m.completion_requested_at || null,
           accepted: !cancelledByClient && (eff === "in_progress" || eff === "completed"),
           is_combo: !!m.is_combo || linkedCount > 1,
           target_username: m.target_username || null,
