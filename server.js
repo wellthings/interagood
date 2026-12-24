@@ -2895,6 +2895,27 @@ app.get(
       });
     });
 
+    // Supplier card details (approved only). select('*') keeps addresses working
+    // even before the supplier_tags migration has been applied.
+    const supRes = await supabase
+      .from('users')
+      .select('*')
+      .eq('role', 'supplier')
+      .eq('kyc_status', 'approved')
+      .limit(400);
+    if (supRes.error) console.error('[supabase]', supRes.error);
+    (supRes.data || []).forEach((u) => {
+      const creator = byUser.get(u.id);
+      if (!creator) return;
+      Object.assign(creator, {
+        supplier_tags: u.supplier_tags || [],
+        address: u.address || '',
+        city: u.city || '',
+        state: u.state || '',
+        pincode: u.pincode || '',
+      });
+    });
+
     let listings = [];
     const res1 = await supabase
       .from('product_listings')
