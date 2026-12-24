@@ -1802,6 +1802,7 @@ async function getKycRecordForUser(userUuid) {
     courses_completed: profile.education || '',
     design_software: profile.design_software || '',
     shop_years: profile.shop_years ?? null,
+    material_tags: profile.material_tags || [],
     address: profile.address || '',
     city: profile.city || '',
     state: profile.state || '',
@@ -1892,13 +1893,19 @@ const kycRequestSchema = z.object({
   tools_photo_path: z.string().trim().max(400).optional().default(''),
 });
 
+// Suppliers only, optional. Other roles never get this key, so zod strips it.
+const supplierKycFields = {
+  business_name: supplierBusinessName,
+  material_tags: z.array(z.string().trim().min(1).max(40)).min(5).max(20).optional(),
+};
+
 const draftSchema = kycRequestSchema.omit({
   aadhaar_front_url: true, aadhaar_back_url: true, selfie_url: true, tools_photo_url: true,
   aadhaar_front_path: true, aadhaar_back_path: true, selfie_path: true, tools_photo_path: true,
 });
 app.put('/api/users/:uuid/kyc-draft', auth, wrap(async (req, res) => {
   const user = await getUser(req.params.uuid);
-  const fields = parse(user.role === 'architect' ? draftSchema.extend({ gender: z.enum(['male', 'female']) }) : user.role === 'supplier' ? draftSchema.extend({ business_name: supplierBusinessName }) : draftSchema, req.body);
+  const fields = parse(user.role === 'architect' ? draftSchema.extend({ gender: z.enum(['male', 'female']) }) : user.role === 'supplier' ? draftSchema.extend(supplierKycFields) : draftSchema, req.body);
   const row = { ...fields, id: 'kyc_' + user.id, user_uuid: user.id, phone: user.phone,
     role: user.role, username: user.username, status: 'pending', submitted: false };
   const result = await supabase.from('kyc_verifications').insert(row);
@@ -1921,7 +1928,7 @@ app.post(
     if (user.role === 'partner' && user.restricted_until && new Date(user.restricted_until).getTime() > Date.now()) {
       throw new HttpError(403, 'Aapke 7 din abhi poore nahi hue hain. 7 din baad hi aap dobara apply kar sakte hain.');
     }
-    const body = parse(user.role === 'architect' ? kycRequestSchema.extend({ gender: z.enum(['male', 'female']) }) : user.role === 'supplier' ? kycRequestSchema.extend({ business_name: supplierBusinessName }) : kycRequestSchema, req.body);
+    const body = parse(user.role === 'architect' ? kycRequestSchema.extend({ gender: z.enum(['male', 'female']) }) : user.role === 'supplier' ? kycRequestSchema.extend(supplierKycFields) : kycRequestSchema, req.body);
     const dob = body.date_of_birth || user.date_of_birth || null;
     const calcAge = body.age != null ? body.age : (dob ? calculateAgeFromDob(dob) : null);
     if (calcAge !== null && calcAge < 18) {
@@ -1968,6 +1975,8 @@ app.post(
       gender: body.gender || null,
       design_software: body.design_software || '',
       shop_years: body.shop_years ?? null,
+      // Left out of the update when not sent, so tags saved with the draft stay.
+      ...(body.material_tags && { material_tags: body.material_tags }),
       address: body.address || '',
       city: body.city || '',
       state: body.state || '',
