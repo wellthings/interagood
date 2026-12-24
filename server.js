@@ -3792,7 +3792,10 @@ app.patch(
         p_order: existing.order_id, p_assignment: existing.id, p_partner: req.params.uuid,
       }));
       if (!finished) throw new HttpError(409, 'Client confirmation is required.');
-      return res.json({ success: true, status: 'completed' });
+      // Finishing the confirmed assignment removes it from the derived Busy list.
+      // Restore availability so this professional can receive their next order.
+      await updateUser(req.params.uuid, { is_online: true });
+      return res.json({ success: true, status: 'completed', is_online: true });
     }
     if (existing.status === 'completed') throw new HttpError(409, 'Assignment already completed.');
     if (rawBody.status === 'completion_requested') {
