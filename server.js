@@ -1151,7 +1151,7 @@ app.post(
         const named = message.match(/(?:column|field)\s+([A-Za-z_][A-Za-z0-9_]*)/i);
         const dotted = message.match(/profiles\.([A-Za-z_][A-Za-z0-9_]*)/i);
         const column = (quoted && quoted[1]) || (dotted && dotted[1]) || (named && named[1]);
-        if (!column || !(column in rest) || column === 'supplier_tags') throw err;
+        if (!column || !(column in rest)) throw err;
         delete rest[column];
       }
     }
@@ -1906,7 +1906,17 @@ app.put('/api/users/:uuid/kyc-draft', auth, wrap(async (req, res) => {
   const fields = parse(user.role === 'architect' ? draftSchema.extend({ gender: z.enum(['male', 'female']) }) : user.role === 'supplier' ? draftSchema.extend({ business_name: supplierBusinessName, supplier_tags: supplierTagsSchema }) : draftSchema, req.body);
   const row = { ...fields, id: 'kyc_' + user.id, user_uuid: user.id, phone: user.phone,
     role: user.role, username: user.username, status: 'pending', submitted: false };
-  const result = await supabase.from('kyc_verifications').insert(row);
+  let result = await supabase.from('kyc_verifications').insert(row);
+  if (result.error && /column|schema|42703|42P01/i.test(String(result.error.message || ''))) {
+    const msg = String(result.error.message || '');
+    const quoted = msg.match(/['"`]([A-Za-z_][A-Za-z0-9_]*)['"`]\s+column/i);
+    const named = msg.match(/(?:column|field)\s+([A-Za-z_][A-Za-z0-9_]*)/i);
+    const column = (quoted && quoted[1]) || (named && named[1]);
+    if (column && column in row) {
+      delete row[column];
+      result = await supabase.from('kyc_verifications').insert(row);
+    }
+  }
   if (result.error?.code === '23505') {
     const edited = db(await supabase.from('kyc_verifications').update(fields)
       .eq('id', row.id).eq('submitted', false).select('id'));
@@ -2003,7 +2013,25 @@ app.post(
       updated_at: now,
     };
 
-    const saved = db(await supabase.from('kyc_verifications').update(record).eq('id', existing.id).eq('submitted', false).select('*').single());
+    let saved;
+    try {
+      saved = db(await supabase.from('kyc_verifications').update(record).eq('id', existing.id).eq('submitted', false).select('*').single());
+    } catch (err) {
+      const msg = String((err && err.message) || '');
+      if (/column|schema|42703|42P01/i.test(msg)) {
+        const quoted = msg.match(/['"`]([A-Za-z_][A-Za-z0-9_]*)['"`]\s+column/i);
+        const named = msg.match(/(?:column|field)\s+([A-Za-z_][A-Za-z0-9_]*)/i);
+        const column = (quoted && quoted[1]) || (named && named[1]);
+        if (column && column in record) {
+          delete record[column];
+          saved = db(await supabase.from('kyc_verifications').update(record).eq('id', existing.id).eq('submitted', false).select('*').single());
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
     res.status(201).json({ success: true, data: saved });
   }),
 );
