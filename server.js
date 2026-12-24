@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { registerVideoCalls } from './video-calls.js';
+import { supplierTagsSchema, registerSupplierTags } from './supplier-tags.js';
 import { registerChatNotifications } from './chat-notifications.js';
 import crypto from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -999,6 +1000,8 @@ const calculateAgeFromDob = (dobValue) => {
   return age >= 0 && age <= 120 ? age : null;
 };
 
+registerSupplierTags(app, {auth, wrap, getUser, updateUser, parse, HttpError});
+
 const supplierBusinessName = z.string().trim().min(2).max(150);
 const profileBase = {
   full_name: z.string().trim().min(2).max(120),
@@ -1016,7 +1019,7 @@ const categoryPick = { category_id: z.coerce.number().int().positive() };
 const skillLevel = z.string().trim().transform((v) => v.toLowerCase()).pipe(z.enum(['new', 'intermediate', 'experienced']));
 const setupSchemas = {
   supplier: z.object({
-    ...profileBase, ...categoryPick, business_name: supplierBusinessName,
+    ...profileBase, ...categoryPick, business_name: supplierBusinessName, supplier_tags: supplierTagsSchema,
     shop_years: z.coerce.number().int().min(0).max(100).default(0),
   }),
   partner: z.object({
@@ -1148,7 +1151,7 @@ app.post(
         const named = message.match(/(?:column|field)\s+([A-Za-z_][A-Za-z0-9_]*)/i);
         const dotted = message.match(/profiles\.([A-Za-z_][A-Za-z0-9_]*)/i);
         const column = (quoted && quoted[1]) || (dotted && dotted[1]) || (named && named[1]);
-        if (!column || !(column in rest)) throw err;
+        if (!column || !(column in rest) || column === 'supplier_tags') throw err;
         delete rest[column];
       }
     }
@@ -1158,6 +1161,7 @@ app.post(
       verified: verifiedFlag,
       card: {
         business_name: user.business_name,
+        supplier_tags: user.supplier_tags || [],
         username: user.username,
         ig_id: user.ig_id,
         role: user.role,
@@ -1802,6 +1806,7 @@ async function getKycRecordForUser(userUuid) {
     courses_completed: profile.education || '',
     design_software: profile.design_software || '',
     shop_years: profile.shop_years ?? null,
+    supplier_tags: profile.supplier_tags || [],
     address: profile.address || '',
     city: profile.city || '',
     state: profile.state || '',
@@ -1898,7 +1903,7 @@ const draftSchema = kycRequestSchema.omit({
 });
 app.put('/api/users/:uuid/kyc-draft', auth, wrap(async (req, res) => {
   const user = await getUser(req.params.uuid);
-  const fields = parse(user.role === 'architect' ? draftSchema.extend({ gender: z.enum(['male', 'female']) }) : user.role === 'supplier' ? draftSchema.extend({ business_name: supplierBusinessName }) : draftSchema, req.body);
+  const fields = parse(user.role === 'architect' ? draftSchema.extend({ gender: z.enum(['male', 'female']) }) : user.role === 'supplier' ? draftSchema.extend({ business_name: supplierBusinessName, supplier_tags: supplierTagsSchema }) : draftSchema, req.body);
   const row = { ...fields, id: 'kyc_' + user.id, user_uuid: user.id, phone: user.phone,
     role: user.role, username: user.username, status: 'pending', submitted: false };
   const result = await supabase.from('kyc_verifications').insert(row);
@@ -1921,7 +1926,7 @@ app.post(
     if (user.role === 'partner' && user.restricted_until && new Date(user.restricted_until).getTime() > Date.now()) {
       throw new HttpError(403, 'Aapke 7 din abhi poore nahi hue hain. 7 din baad hi aap dobara apply kar sakte hain.');
     }
-    const body = parse(user.role === 'architect' ? kycRequestSchema.extend({ gender: z.enum(['male', 'female']) }) : user.role === 'supplier' ? kycRequestSchema.extend({ business_name: supplierBusinessName }) : kycRequestSchema, req.body);
+    const body = parse(user.role === 'architect' ? kycRequestSchema.extend({ gender: z.enum(['male', 'female']) }) : user.role === 'supplier' ? kycRequestSchema.extend({ business_name: supplierBusinessName, supplier_tags: supplierTagsSchema }) : kycRequestSchema, req.body);
     const dob = body.date_of_birth || user.date_of_birth || null;
     const calcAge = body.age != null ? body.age : (dob ? calculateAgeFromDob(dob) : null);
     if (calcAge !== null && calcAge < 18) {
@@ -1968,6 +1973,7 @@ app.post(
       gender: body.gender || null,
       design_software: body.design_software || '',
       shop_years: body.shop_years ?? null,
+      supplier_tags: user.role === 'supplier' ? body.supplier_tags : [],
       address: body.address || '',
       city: body.city || '',
       state: body.state || '',
