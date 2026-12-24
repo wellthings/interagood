@@ -938,15 +938,11 @@ app.patch(
 );
 
 const optBool = z.boolean().nullish();
-const optUrl = z.string().url().nullish().or(z.literal(''));
-const businessSchema = z.object({
+const reqUrl = z.string().url();
+
+const businessBase = z.object({
   business_name: z.string().trim().min(1).max(150),
-  profile_photo_url: optUrl,
-  banner_url: optUrl,
-  age: z.coerce.number().int().min(20).max(65).nullish(),
-  experience_years: z.coerce.number().int().min(4).max(20).nullish(),
-  has_team: optBool,
-  team_members_count: z.coerce.number().int().min(0).nullish(),
+  profile_photo_url: reqUrl,
 });
 
 const PARTNER_ONLY_FIELDS = ['age', 'experience_years', 'has_team', 'team_members_count'];
@@ -956,12 +952,13 @@ app.patch(
   auth,
   wrap(async (req, res) => {
     await requireApprovedKyc(req.params.uuid);
-    const updates = parse(businessSchema, req.body);
-    for (const key of ['profile_photo_url', 'banner_url']) {
-      if (updates[key] === '') updates[key] = null;
-    }
-    // Role comes from the token, never from the request body
-    if (req.auth.role === 'supplier') {
+    const role = req.auth.role;
+    let schema = businessBase;
+    if (role === 'supplier') schema = schema.extend({ banner_url: reqUrl });
+    const updates = parse(schema, req.body);
+    if (updates.profile_photo_url === '') updates.profile_photo_url = null;
+    if (role === 'supplier') {
+      if (updates.banner_url === '') updates.banner_url = null;
       for (const key of PARTNER_ONLY_FIELDS) updates[key] = null;
     } else {
       if (!updates.age || !updates.experience_years) throw new HttpError(400, 'Age and experience are required');
@@ -1010,8 +1007,7 @@ const profileBase = {
   city: z.string().trim().min(2).max(80),
   state: z.string().trim().min(2).max(80),
   pincode: z.string().regex(/^\d{6}$/, 'Pincode must be 6 digits'),
-  profile_photo_url: z.string().url().nullish().or(z.literal('')),
-  banner_url: z.string().url().nullish().or(z.literal('')),
+  profile_photo_url: z.string().url(),
   latitude: z.coerce.number().min(-90).max(90).nullish(),
   longitude: z.coerce.number().min(-180).max(180).nullish(),
 };
@@ -1020,6 +1016,7 @@ const skillLevel = z.string().trim().transform((v) => v.toLowerCase()).pipe(z.en
 const setupSchemas = {
   supplier: z.object({
     ...profileBase, ...categoryPick, business_name: supplierBusinessName, supplier_tags: supplierTagsSchema,
+    banner_url: z.string().url(),
     shop_years: z.coerce.number().int().min(0).max(100).default(0),
   }),
   partner: z.object({
@@ -1034,8 +1031,7 @@ const setupSchemas = {
     pincode: z.string().trim().max(20).nullish().or(z.literal('')),
     latitude: z.coerce.number().min(-90).max(90).nullish(),
     longitude: z.coerce.number().min(-180).max(180).nullish(),
-    profile_photo_url: z.string().url().nullish().or(z.literal('')),
-    banner_url: z.string().url().nullish().or(z.literal('')),
+    profile_photo_url: z.string().url(),
     experience_years: z.coerce.number().int().min(0).max(40).nullish(),
     skill_level: skillLevel.default('intermediate'),
     has_tools: z.boolean(),
@@ -1885,8 +1881,7 @@ const kycRequestSchema = z.object({
   pincode: z.string().trim().max(10).nullish().or(z.literal('')),
   latitude: z.coerce.number().min(-90).max(90).nullish(),
   longitude: z.coerce.number().min(-180).max(180).nullish(),
-  profile_photo_url: z.string().trim().max(2000).nullish().or(z.literal('')),
-  banner_url: z.string().trim().max(2000).nullish().or(z.literal('')),
+  profile_photo_url: z.string().trim().max(2000),
   aadhaar_front_url: z.string().trim().min(5),
   aadhaar_back_url: z.string().trim().min(5),
   selfie_url: z.string().trim().min(5),
@@ -1936,7 +1931,7 @@ app.post(
     if (user.role === 'partner' && user.restricted_until && new Date(user.restricted_until).getTime() > Date.now()) {
       throw new HttpError(403, 'Aapke 7 din abhi poore nahi hue hain. 7 din baad hi aap dobara apply kar sakte hain.');
     }
-    const body = parse(user.role === 'architect' ? kycRequestSchema.extend({ gender: z.enum(['male', 'female']) }) : user.role === 'supplier' ? kycRequestSchema.extend({ business_name: supplierBusinessName, supplier_tags: supplierTagsSchema }) : kycRequestSchema, req.body);
+    const body = parse(user.role === 'architect' ? kycRequestSchema.extend({ gender: z.enum(['male', 'female']) }) : user.role === 'supplier' ? kycRequestSchema.extend({ business_name: supplierBusinessName, supplier_tags: supplierTagsSchema, banner_url: z.string().trim().max(2000) }) : kycRequestSchema, req.body);
     const dob = body.date_of_birth || user.date_of_birth || null;
     const calcAge = body.age != null ? body.age : (dob ? calculateAgeFromDob(dob) : null);
     if (calcAge !== null && calcAge < 18) {
