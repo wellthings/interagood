@@ -2808,6 +2808,16 @@ app.get(
   }),
 );
 
+// Approved supplier directory is independent of uploads, location and payment cycles.
+app.get('/api/public/supplier-directory', publicLimiter, wrap(async (req, res) => {
+  const { offset } = parse(z.object({ offset: z.coerce.number().int().min(0).default(0) }), req.query);
+  const rows = db(await supabase.from('users')
+    .select('id, business_name, profile_photo_url, banner_url, supplier_tags, address, city, state, pincode')
+    .eq('role', 'supplier').eq('kyc_status', 'approved')
+    .order('created_at', { ascending: false }).order('id').range(offset, offset + 99));
+  res.json({ success: true, data: rows, next_offset: rows.length === 100 ? offset + 100 : null });
+}));
+
 app.get(
   '/api/public/suppliers/:id/contact',
   publicLimiter,
@@ -2815,8 +2825,10 @@ app.get(
   wrap(async (req, res) => {
     const action = String(req.query.action || '');
     if (!['call', 'chat', 'navigate'].includes(action)) throw new HttpError(400, 'Invalid action');
-    const row = await getCardRow(req.params.id);
-    if (row.role !== 'supplier') throw new HttpError(404, 'Card not found');
+    if (!z.string().uuid().safeParse(req.params.id).success) throw new HttpError(400, 'Invalid card id');
+    const row = db(await supabase.from('users').select('id, business_name, latitude, longitude')
+      .eq('id', req.params.id).eq('role', 'supplier').eq('kyc_status', 'approved').maybeSingle());
+    if (!row) throw new HttpError(404, 'Supplier not found');
     if (action === 'navigate') {
       if (row.latitude == null || row.longitude == null) throw new HttpError(404, 'Location is not available for this card');
       return res.json({ success: true, url: `https://www.google.com/maps/dir/?api=1&destination=${Number(row.latitude)},${Number(row.longitude)}` });

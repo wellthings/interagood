@@ -3,7 +3,7 @@ import { z } from 'zod';
 export const supplierTagsSchema = z.array(
   z.string().transform(value => value.trim().replace(/\s+/gu, ' '))
     .pipe(z.string().min(1, 'Tag cannot be empty').max(40, 'Each tag can have up to 40 characters'))
-).min(5, 'Add at least 5 tags').max(50, 'You can add up to 50 tags')
+).min(5, 'Add at least 5 tags').max(8, 'You can add up to 8 tags')
   .refine(tags => new Set(tags.map(tag => tag.toLowerCase())).size === tags.length, 'Duplicate tags are not allowed');
 
 export function registerSupplierTags(app, {auth, wrap, getUser, updateUser, parse, HttpError}) {

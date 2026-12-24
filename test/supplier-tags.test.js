@@ -7,7 +7,8 @@ test('requires five distinct nonempty tags and normalizes whitespace',()=>{
   assert.equal(supplierTagsSchema.safeParse([...tags.slice(0,4),' cement ']).success,false);
   assert.equal(supplierTagsSchema.safeParse([...tags.slice(0,4),'   ']).success,false);
   assert.equal(supplierTagsSchema.safeParse([...tags,'a'.repeat(41)]).success,false);
-  assert.equal(supplierTagsSchema.safeParse(Array.from({length:51},(_,i)=>'Tag '+i)).success,false);
+  assert.equal(supplierTagsSchema.safeParse(Array.from({length:9},(_,i)=>'Tag '+i)).success,false);
+  assert.equal(supplierTagsSchema.safeParse(Array.from({length:8},(_,i)=>'Tag '+i)).success,true);
   assert.deepEqual(supplierTagsSchema.parse(['  Wall   Paint ',...tags.slice(1)]),['Wall Paint',...tags.slice(1)]);
   assert.equal(supplierTagsSchema.safeParse(['सीमेंट','लकड़ी','पेंट','टाइल्स','लोहा']).success,true);
 });
