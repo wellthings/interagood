@@ -39,3 +39,22 @@ Business cards (for the client app, any valid access token): `GET cards` (`role`
 Account: `POST users/:uuid/cancel-autopay` and `DELETE users/:uuid` both cancel the Razorpay subscription immediately, delete the user's files from the `media` bucket and delete the user row (samples cascade). Run migrations `20261031_006_sample_price.sql` (sample price tag: `price`, `price_unit`) and `20261031_007_sample_caption.sql` (sample `caption`; the sample name is `title`), then `20261031_008_fix_sample_columns.sql` (forces `caption` to varchar and `price` to numeric if the table already had those columns with other types).
 
 Partner/Supplier payment (Razorpay Subscriptions, partner Rs 109/month, supplier Rs 219/month, first charge at authorization; Razorpay Checkout shows the payment methods and sets up AutoPay on pay): set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` (optional `RAZORPAY_PLAN_ID` for supplier and `RAZORPAY_PARTNER_PLAN_ID` for partner; otherwise the plans are found/created automatically). `POST users/:uuid/subscription` creates the subscription from the user's own phone/email, `POST users/:uuid/subscription/verify` checks the signature and activates the user. Point a Razorpay webhook to `POST /api/razorpay/webhook` with events `subscription.activated|charged|halted|cancelled|completed|paused`.
+
+
+### Order chat notifications
+
+Apply `supabase/migrations/20261224_058_chat_notifications.sql` after the existing
+order-message migration. The backend creates one persistent Web Push (VAPID)
+key pair in the server-only `web_push_config` table; no new Agora or environment
+variables are required. Keep that row when restoring the database so existing
+browser subscriptions continue working. The browser receives only the public key.
+
+Clients and professionals can choose **Enable phone notifications** inside a
+conversation. HTTPS and browser permission are required. On iPhone/iPad, install
+the website on the Home Screen first. Notification delivery is best effort; a
+saved message remains available even if push delivery fails. Read acknowledgements
+clear the card badge and open device notifications. Explicit logout unsubscribes
+the device. Expired push endpoints are removed after a 404/410 provider response.
+
+Validation: `node --test test/chat-notifications.test.js test/video-calls.test.js`.
+Frontend regression fixtures are in the website repository's `tests/` directory.

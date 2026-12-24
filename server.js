@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { registerVideoCalls } from './video-calls.js';
+import { registerChatNotifications } from './chat-notifications.js';
 import crypto from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import express from 'express';
@@ -3940,6 +3941,11 @@ const messageAssignment = async (assignmentId, actor) => {
   return row;
 };
 
+const notifyOrderMessage = registerChatNotifications(app, {
+  supabase, messageAuth, messageActor, messageAssignment, loadAssignmentsMeta,
+  getEffectiveAssignStatus, wrap, db, parse, HttpError
+});
+
 app.get(
   '/api/assignments/:id/messages',
   messageAuth,
@@ -3961,7 +3967,7 @@ app.post(
   messageAuth,
   wrap(async (req, res) => {
     const actor = await messageActor(req);
-    await messageAssignment(req.params.id, actor);
+    const assignment = await messageAssignment(req.params.id, actor);
     const { message } = parse(z.object({ message: z.string().trim().min(1).max(2000) }), req.body);
     const { data, error } = await supabase
       .from('order_messages')
@@ -3970,6 +3976,8 @@ app.post(
       .single();
     if (error) throw new HttpError(500, error.message);
     res.status(201).json({ success: true, data });
+    // Delivery problems must not turn an already saved message into a failed send.
+    notifyOrderMessage(assignment, actor, data).catch(() => console.warn('[chat push] Notification setup unavailable'));
   }),
 );
 
