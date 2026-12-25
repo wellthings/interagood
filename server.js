@@ -2839,7 +2839,7 @@ app.get(
 app.get('/api/public/supplier-directory', publicLimiter, wrap(async (req, res) => {
   const { offset } = parse(z.object({ offset: z.coerce.number().int().min(0).default(0) }), req.query);
   const rows = db(await supabase.from('users')
-    .select('id, business_name, profile_photo_url, banner_url, supplier_tags, home_delivery, address, city, state, pincode')
+    .select('id, business_name, category_name, profile_photo_url, banner_url, supplier_tags, home_delivery, address, city, state, pincode')
     .eq('role', 'supplier').eq('kyc_status', 'approved')
     .order('created_at', { ascending: false }).order('id').range(offset, offset + 99));
   res.json({ success: true, data: rows, next_offset: rows.length === 100 ? offset + 100 : null });
