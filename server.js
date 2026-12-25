@@ -954,7 +954,7 @@ app.patch(
     await requireApprovedKyc(req.params.uuid);
     const role = req.auth.role;
     let schema = businessBase;
-    if (role === 'supplier') schema = schema.extend({ banner_url: reqUrl });
+    if (role === 'supplier') schema = schema.extend({ banner_url: reqUrl, home_delivery: z.boolean().optional() });
     const updates = parse(schema, req.body);
     if (updates.profile_photo_url === '') updates.profile_photo_url = null;
     if (role === 'supplier') {
@@ -1018,6 +1018,7 @@ const setupSchemas = {
     ...profileBase, ...categoryPick, business_name: supplierBusinessName, supplier_tags: supplierTagsSchema,
     banner_url: z.string().url(),
     shop_years: z.coerce.number().int().min(0).max(100).default(0),
+    home_delivery: z.boolean().optional().default(false),
   }),
   partner: z.object({
     partner_type: z.enum(['carigar', 'helper']),
@@ -1803,6 +1804,7 @@ async function getKycRecordForUser(userUuid) {
     design_software: profile.design_software || '',
     shop_years: profile.shop_years ?? null,
     supplier_tags: profile.supplier_tags || [],
+    home_delivery: profile.home_delivery === true,
     address: profile.address || '',
     city: profile.city || '',
     state: profile.state || '',
@@ -1875,6 +1877,7 @@ const kycRequestSchema = z.object({
   courses_completed: z.string().trim().max(120).nullish().or(z.literal('')),
   design_software: z.string().trim().max(120).nullish().or(z.literal('')),
   shop_years: z.coerce.number().int().min(0).max(80).nullish(),
+  home_delivery: z.boolean().optional().default(false),
   address: z.string().trim().max(300).nullish().or(z.literal('')),
   city: z.string().trim().max(80).nullish().or(z.literal('')),
   state: z.string().trim().max(80).nullish().or(z.literal('')),
@@ -1979,6 +1982,7 @@ app.post(
       design_software: body.design_software || '',
       shop_years: body.shop_years ?? null,
       supplier_tags: user.role === 'supplier' ? body.supplier_tags : [],
+      home_delivery: user.role === 'supplier' ? !!body.home_delivery : false,
       address: body.address || '',
       city: body.city || '',
       state: body.state || '',
@@ -2670,7 +2674,7 @@ app.delete(
 // Card JSON never contains the phone number or coordinates. They are used only on the server to build the
 // call / chat / navigation links, which the client app opens when the matching button is tapped.
 const CARD_COLUMNS =
-  'user_id:id, role, username, business_name, profile_photo_url, banner_url, category_name, latitude, longitude, created_at, onboarding!inner(payment_status, next_due_at), dashboard(is_online)';
+  'user_id:id, role, username, business_name, profile_photo_url, banner_url, category_name, home_delivery, latitude, longitude, created_at, onboarding!inner(payment_status, next_due_at), dashboard(is_online)';
 const flatCard = ({ user_id, onboarding, dashboard, created_at, ...rest }) => ({
   id: user_id,
   ...rest,
@@ -2835,7 +2839,7 @@ app.get(
 app.get('/api/public/supplier-directory', publicLimiter, wrap(async (req, res) => {
   const { offset } = parse(z.object({ offset: z.coerce.number().int().min(0).default(0) }), req.query);
   const rows = db(await supabase.from('users')
-    .select('id, business_name, profile_photo_url, banner_url, supplier_tags, address, city, state, pincode')
+    .select('id, business_name, profile_photo_url, banner_url, supplier_tags, home_delivery, address, city, state, pincode')
     .eq('role', 'supplier').eq('kyc_status', 'approved')
     .order('created_at', { ascending: false }).order('id').range(offset, offset + 99));
   res.json({ success: true, data: rows, next_offset: rows.length === 100 ? offset + 100 : null });
