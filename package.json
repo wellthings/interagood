@@ -1,14 +1,17 @@
 {
   "name": "interagood-backend",
   "version": "1.0.0",
-  "description": "Pure Node.js Express backend for Interagood (Railway & Supabase)",
+  "description": "Pure Node.js Express backend for Interagood (Cloudflare Containers & Supabase)",
   "main": "server.js",
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "deploy": "wrangler deploy",
+    "logs": "wrangler tail"
   },
   "dependencies": {
+    "@cloudflare/containers": "^0.3.7",
     "@supabase/supabase-js": "^2.49.1",
     "agora-token": "2.0.7",
     "bcryptjs": "^3.0.3",
@@ -25,5 +28,8 @@
   },
   "engines": {
     "node": ">=22.0.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.177.0"
   }
 }
