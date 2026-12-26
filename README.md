@@ -27,11 +27,10 @@ The same Express server runs inside a Cloudflare Container. No API or database c
 3. Deploy: `npm run deploy` (`wrangler deploy`). Wrangler builds `Dockerfile` and pushes the image.
 4. The Worker URL is shown after deploy. Health check is `/health`. Point the website and payment webhooks to it, then remove the old Railway domain.
 
-Files: `Dockerfile` (backend image), `worker/index.js` (Durable Object that starts the container, waits for `/health`, and forwards every request), `wrangler.jsonc` (Worker and container config).
+Files: `Dockerfile` (backend image), `worker/index.js` (forwards every request to one always-on container and passes env vars), `wrangler.jsonc` (Worker and container config).
 
 Notes:
-- The container uses the `durable_object` scheduling policy. It uses one container instance and stays warm for up to 6 hours of no requests, then restarts on the next request.
-- If deploy fails at `/accounts/<id>/containers/me`, the account is not ready for Containers. Check that the same account has the Workers Paid plan, that Workers & Pages → Containers is enabled in the dashboard, and that the API token has **Containers: Edit** (Workers Builds tokens get this by default).
+- One container stays running, like Railway, so the in-memory OTP throttle and the 15-second rejected-signup cleanup keep working.
 - Logs: `npm run logs` or Cloudflare dashboard → Workers → `interagood-backend` → Logs.
 - Railway config (`railway.json`) is kept only as a fallback.
 

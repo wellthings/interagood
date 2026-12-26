@@ -1,4 +1,4 @@
-import { DurableObject } from 'cloudflare:workers';
+import { Container, getContainer } from '@cloudflare/containers';
 
 // Every backend setting from Railway is passed to the container unchanged.
 // Add Worker secrets with: npx wrangler secret put <NAME>
@@ -42,96 +42,39 @@ const ENV_KEYS = [
   'PAYMENT_TEST_MODE',
 ];
 
-const PORT = 3000;
-// Cloudflare allows up to 6 hours of idle time. The container stays warm for
-// normal use and restarts on the next request after a long idle period.
-const INACTIVITY_TIMEOUT_MS = 6 * 60 * 60 * 1000;
-
-function containerEnv(env) {
-  const vars = { NODE_ENV: 'production', PORT: String(PORT) };
-  for (const key of ENV_KEYS) {
-    if (env[key] !== undefined && env[key] !== null) vars[key] = String(env[key]);
-  }
-  return vars;
-}
-
-export class InteragoodBackend extends DurableObject {
-  starting;
+export class InteragoodBackend extends Container {
+  defaultPort = 3000;
+  // One always-on instance, like Railway. This keeps in-memory OTP throttles
+  // and the rejected-signup cleanup timer running.
+  sleepAfter = '10m';
+  enableInternet = true;
 
   constructor(ctx, env) {
     super(ctx, env);
-    this.appEnv = env;
-    const container = ctx.container;
-    if (container?.running) {
-      void ctx.blockConcurrencyWhile(() => container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS));
+    const vars = { NODE_ENV: 'production', PORT: '3000' };
+    for (const key of ENV_KEYS) {
+      if (env[key] !== undefined && env[key] !== null) vars[key] = String(env[key]);
     }
+    this.envVars = vars;
   }
 
-  async fetch(request) {
-    // Concurrent requests share startup and readiness checks.
-    this.starting ??= this.startAndWaitForPort().finally(() => {
-      this.starting = undefined;
-    });
-    await this.starting;
-
-    const url = new URL(request.url);
-    url.protocol = 'http:';
-    url.host = 'container';
-    const forwarded = new Request(url, request);
-    forwarded.headers.delete('host');
-
-    // Keep the real client IP for Express rate limits and logs.
-    const clientIp = request.headers.get('cf-connecting-ip');
-    if (clientIp) {
-      const prior = request.headers.get('x-forwarded-for');
-      forwarded.headers.set('x-forwarded-for', prior ? `${prior}, ${clientIp}` : clientIp);
-    }
-
-    return this.ctx.container.getTcpPort(PORT).fetch(forwarded);
+  // Do not stop on idle; renew the activity timer instead.
+  async onActivityExpired() {
+    this.renewActivityTimeout();
   }
 
-  async startAndWaitForPort() {
-    const container = this.ctx.container;
-    if (!container) throw new Error('No container is configured for this Durable Object');
+  onStart() {
+    console.log('[interagood-backend] container started');
+  }
 
-    if (!container.running) {
-      container.start({
-        image: container.images.app,
-        instance: 'standard-1',
-        enableInternet: true,
-        env: containerEnv(this.appEnv),
-      });
-      this.ctx.waitUntil(
-        container
-          .monitor()
-          .then(() => console.log('[interagood-backend] container exited'))
-          .catch((error) => console.error('[interagood-backend] container error', error)),
-      );
-    }
-    await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
-
-    const port = container.getTcpPort(PORT);
-    let lastError;
-    for (let attempt = 0; attempt < 100; attempt++) {
-      try {
-        const response = await port.fetch('http://container/health', {
-          signal: AbortSignal.timeout(1000),
-        });
-        await response.body?.cancel();
-        if (!response.ok) throw new Error(`Health check returned ${response.status}`);
-        return;
-      } catch (error) {
-        lastError = error;
-        await scheduler.wait(200);
-      }
-    }
-    throw new Error(`Container did not become ready on port ${PORT}`, { cause: lastError });
+  onError(error) {
+    console.error('[interagood-backend] container error', error);
   }
 }
 
 export default {
-  fetch(request, env) {
-    // One singleton container, like Railway, so in-memory OTP throttles work.
-    return env.INTERAGOOD_BACKEND.getByName('cf-singleton-container').fetch(request);
+  async fetch(request, env) {
+    const container = getContainer(env.INTERAGOOD_BACKEND);
+    return container.fetch(request);
   },
 };
