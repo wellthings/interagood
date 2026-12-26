@@ -321,6 +321,7 @@ const PLANS = {
   supplier: { key: 'interagood_supplier_219', name: 'InteraGood Supplier Program', amountPaise: 21900, leadsStatus: 'deals_activated' },
   partner: { key: 'interagood_partner_109', name: 'InteraGood Partner Program', amountPaise: 10900, leadsStatus: 'leads_activated' },
   architect: { key: 'interagood_architect_310', name: 'InteraGood Architect Program', amountPaise: 31000, leadsStatus: 'active' },
+  business: { key: 'interagood_business_109', name: 'InteraGood Business Program', amountPaise: 10900, leadsStatus: 'leads_activated' },
 };
 
 const rzp = async (method, path, body) => {
@@ -519,7 +520,7 @@ app.post(
   }),
 );
 
-const SIGNUP_ROLES = ['partner', 'supplier', 'architect'];
+const SIGNUP_ROLES = ['partner', 'supplier', 'architect', 'business'];
 
 const availabilityLimiter = rateLimit({
   windowMs: 60_000,
@@ -1928,8 +1929,8 @@ app.post(
   auth,
   wrap(async (req, res) => {
     const user = await getUser(req.params.uuid);
-    if (!['partner', 'supplier', 'architect'].includes(user.role)) {
-      throw new HttpError(403, 'KYC is only available for partner, supplier or architect accounts');
+    if (!['partner', 'supplier', 'architect', 'business'].includes(user.role)) {
+      throw new HttpError(403, 'KYC is only available for partner, supplier, architect or business accounts');
     }
     if (user.role === 'partner' && user.restricted_until && new Date(user.restricted_until).getTime() > Date.now()) {
       throw new HttpError(403, 'Aapke 7 din abhi poore nahi hue hain. 7 din baad hi aap dobara apply kar sakte hain.');
