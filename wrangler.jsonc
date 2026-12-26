@@ -10,9 +10,12 @@
   "containers": [
     {
       "class_name": "InteragoodBackend",
-      "image": "./Dockerfile",
-      "instance_type": "standard-1",
-      "max_instances": 1
+      "scheduling_policy": "durable_object",
+      "images": {
+        "app": {
+          "dockerfile": "./Dockerfile"
+        }
+      }
     }
   ],
   "durable_objects": {
