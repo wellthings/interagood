@@ -12,27 +12,11 @@ npm install
 npm run dev
 ```
 
-## Deploy on Cloudflare (Containers)
-The same Express server runs inside a Cloudflare Container. No API or database change is needed. This needs a Workers Paid plan and Docker running on the machine that deploys (or Workers Builds).
-
-1. Log in once: `npx wrangler login`.
-2. Add the settings from Railway as Worker secrets (repeat for each name):
-   ```bash
-   npx wrangler secret put SUPABASE_URL
-   npx wrangler secret put SUPABASE_SERVICE_ROLE_KEY
-   npx wrangler secret put JWT_SECRET
-   npx wrangler secret put JWT_REFRESH_SECRET
-   ```
-   Add the other optional variables the same way (`CORS_ORIGIN`, `FAST2SMS_API_KEY`, `FAST2SMS_OTP_ID`, `RAZORPAY_*`, `PAYU_*`, `AGORA_APP_ID`, `AGORA_APP_CERTIFICATE`, `CRON_SECRET`, `APP_URL`, `PAYMENT_TEST_MODE`, `SIGNUP_OTP_REQUIRED`, etc.).
-3. Deploy: `npm run deploy` (`wrangler deploy`). Wrangler builds `Dockerfile` and pushes the image.
-4. The Worker URL is shown after deploy. Health check is `/health`. Point the website and payment webhooks to it, then remove the old Railway domain.
-
-Files: `Dockerfile` (backend image), `worker/index.js` (forwards every request to one always-on container and passes env vars), `wrangler.jsonc` (Worker and container config).
-
-Notes:
-- One container stays running, like Railway, so the in-memory OTP throttle and the 15-second rejected-signup cleanup keep working.
-- Logs: `npm run logs` or Cloudflare dashboard → Workers → `interagood-backend` → Logs.
-- Railway config (`railway.json`) is kept only as a fallback.
+## Deploy on Railway
+1. Push this repo to GitHub.
+2. Railway → New Project → Deploy from GitHub repo (root directory is the repo root).
+3. Add variables: `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `JWT_SECRET`, `JWT_REFRESH_SECRET` (optional: `CORS_ORIGIN`).
+4. Generate a public domain; health check is `/health`.
 
 ## API (all under `/api`)
 Public: `GET check-availability`, `POST otp/send` (`{phone}`), `POST otp/verify` (`{phone, otp}` returns `otpToken`), `POST register` (`{role, phone, otpToken, termsAccepted: true, username, password}`; no email), `POST login`, `POST auth/refresh`, `GET categories/{partner|supplier}`, `GET age-options`.
