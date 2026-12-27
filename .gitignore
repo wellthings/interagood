@@ -5,3 +5,6 @@ node_modules/
 *.log
 .DS_Store
 supabase/.temp/
+
+# Wrangler local state and generated cache
+.wrangler/
