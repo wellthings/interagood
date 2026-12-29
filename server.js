@@ -678,6 +678,23 @@ const categoryRoute = (table) =>
     res.json({ success: true, data: rows.map(({ icon_name, ...c }) => ({ ...c, icon: icon_name })) });
   });
 
+app.get('/api/categories/business', wrap(async (_req, res) => {
+  const rows = db(await supabase.from('business_category')
+    .select('id, slug, name, sort_order').eq('is_active', true).order('sort_order').order('id'));
+  res.json({ success: true, data: rows });
+}));
+app.get('/api/categories/business/subcategories', wrap(async (req, res) => {
+  const categoryId = req.query.category_id;
+  if (categoryId !== undefined && !/^[1-9][0-9]*$/.test(String(categoryId))) {
+    throw new HttpError(400, 'Invalid category_id');
+  }
+  let query = supabase.from('business_subcategory')
+    .select('id, category_id, slug, name, sort_order').eq('is_active', true)
+    .order('sort_order').order('id');
+  if (categoryId !== undefined) query = query.eq('category_id', categoryId);
+  res.json({ success: true, data: db(await query) });
+}));
+
 app.get('/api/categories/partner', categoryRoute('partner_categories'));
 app.get('/api/categories/supplier', categoryRoute('supplier_categories'));
 app.get('/api/partner_category', categoryRoute('partner_categories'));
