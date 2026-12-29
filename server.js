@@ -688,11 +688,21 @@ app.get('/api/categories/business/subcategories', wrap(async (req, res) => {
   if (categoryId !== undefined && !/^[1-9][0-9]*$/.test(String(categoryId))) {
     throw new HttpError(400, 'Invalid category_id');
   }
-  let query = supabase.from('business_subcategory')
-    .select('id, category_id, slug, name, sort_order').eq('is_active', true)
-    .order('sort_order').order('id');
-  if (categoryId !== undefined) query = query.eq('category_id', categoryId);
-  res.json({ success: true, data: db(await query) });
+  // Existing master tables may omit optional slug, is_active or sort_order columns.
+  // Read their actual rows; expose only the fields used by the category picker.
+  const rows = db(await supabase.from('business_subcategory').select('*'));
+  const data = rows
+    .filter((row) => row.is_active !== false)
+    .map((row) => ({
+      id: row.id,
+      category_id: row.category_id ?? row.business_category_id,
+      name: row.name ?? row.subcategory_name,
+      sort_order: row.sort_order ?? row.id,
+    }))
+    .filter((row) => row.category_id != null && row.name &&
+      (categoryId === undefined || String(row.category_id) === String(categoryId)))
+    .sort((a, b) => Number(a.sort_order) - Number(b.sort_order) || Number(a.id) - Number(b.id));
+  res.json({ success: true, data });
 }));
 
 app.get('/api/categories/partner', categoryRoute('partner_categories'));
