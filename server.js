@@ -690,7 +690,7 @@ app.get('/api/categories/business/subcategories', wrap(async (req, res) => {
   }
   // Existing master tables may omit optional slug, is_active or sort_order columns.
   // Read their actual rows; expose only the fields used by the category picker.
-  const rows = db(await supabase.from('business_subcategory').select('*'));
+  const rows = db(await supabase.from('business_sub_category').select('*'));
   const data = rows
     .filter((row) => row.is_active !== false)
     .map((row) => ({
