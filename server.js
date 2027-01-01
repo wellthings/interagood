@@ -1,4 +1,6 @@
 import 'dotenv/config';
+import { dashboardAccess, DASHBOARD_PLANS } from './dashboard-access.js';
+import { registerDashboardPayments } from './dashboard-payments.js';
 import { registerVideoCalls } from './video-calls.js';
 import { supplierTagsSchema, registerSupplierTags } from './supplier-tags.js';
 import { registerChatNotifications } from './chat-notifications.js';
@@ -247,7 +249,16 @@ const getUser = async (id) => {
   const dashboard = db(dashboardResult) || {};
   const { user_id: _o, ...onboardingRest } = onboarding;
   const { user_id: _d, ...dashboardRest } = dashboard;
-  return { ...onboardingRest, ...dashboardRest, ...user };
+  const result = { ...onboardingRest, ...dashboardRest, ...user };
+  if (user.role === 'business') {
+    const membership = db(await supabase.from('dashboard_memberships').select('*').eq('user_id', id).maybeSingle());
+    const access = dashboardAccess(user, membership);
+    result.dashboard_access = access;
+    result.selected_plan = access.plan || user.requested_dashboard_plan || null;
+    result.payment_status = access.plan ? 'paid' : 'unpaid';
+    result.next_due_at = membership?.expires_at || null;
+  }
+  return result;
 };
 
 const updateUser = async (id, updates) => {
@@ -277,7 +288,8 @@ const assertActive = async (id) => {
   if (!isPaymentActive(user)) throw new HttpError(402, 'Subscription is not active. Please complete the payment first.');
 };
 const requireActive = wrap(async (req, _res, next) => {
-  await assertActive(req.params.uuid);
+  if (req.get('X-Dashboard-Scope')) await requireDashboardScope(req);
+  else await assertActive(req.params.uuid);
   next();
 });
 const effectivePaymentStatus = (user) => {
@@ -357,6 +369,7 @@ async function requireApprovedKyc(id) {
 
 const activateSubscriber = async (id, reference) => {
   const user = await getUser(id);
+  if (user.role === 'business') throw new HttpError(403, 'Use verified dashboard checkout to activate this plan.');
   const plan = PLANS[user.role];
   if (!plan) throw new HttpError(403, 'No plan for this role');
   await requireApprovedKyc(id);
@@ -558,6 +571,7 @@ app.get('/api/signup-settings', (_req, res) => res.set('Cache-Control', 'no-stor
 
 const registerSchema = z.object({
   role: z.enum(SIGNUP_ROLES),
+  requested_dashboard_plan: z.enum(['business', 'property', 'both']).optional(),
   phone: phoneSchema,
   otpToken: z.string().optional(),
   termsAccepted: z.literal(true, { error: 'Please accept the Privacy Policy and Terms & Conditions' }),
@@ -584,6 +598,7 @@ app.post(
         .insert({
           id: crypto.randomUUID(),
           role: body.role,
+          requested_dashboard_plan: body.role === 'business' ? (body.requested_dashboard_plan || 'business') : null,
           phone: body.phone,
           username: body.username,
           password_hash: await bcrypt.hash(body.password, 10),
@@ -670,6 +685,50 @@ app.post(
     res.json({ success: true, ...signTokens(user) });
   }),
 );
+
+// Paid dashboard access must be read from the database on every access check.
+const getDashboardAccess = async (user) => {
+  const membership = db(await supabase.from('dashboard_memberships').select('*')
+    .eq('user_id', user.id).maybeSingle());
+  return dashboardAccess(user, membership);
+};
+app.get('/api/dashboard/access', auth, wrap(async (req, res) => {
+  const user = await getUser(req.auth.sub);
+  const access = await getDashboardAccess(user);
+  res.set('Cache-Control', 'no-store').json({
+    success: true, access, role: user.role,
+    plans: DASHBOARD_PLANS,
+    requested_plan: user.requested_dashboard_plan || null,
+    kyc_status: user.kyc_status || null,
+  });
+}));
+
+const requireDashboardScope = async (req) => {
+  const user = await getUser(req.auth.sub);
+  const scope = req.get('X-Dashboard-Scope');
+  if (!scope) {
+    if (user.role === 'business') throw new HttpError(403, 'Choose a Business or Property dashboard first.');
+    return null;
+  }
+  if (!['business', 'property'].includes(scope)) throw new HttpError(400, 'Invalid dashboard scope');
+  const access = await getDashboardAccess(user);
+  if (!access[scope]) throw new HttpError(402, 'This dashboard requires an active plan. Open Switch Dashboard to upgrade.');
+  return scope;
+};
+const requireListingAccess = wrap(async (req, _res, next) => {
+  req.dashboardScope = await requireDashboardScope(req);
+  if (!req.dashboardScope && req.method === 'POST') await assertActive(req.params.uuid);
+  next();
+});
+
+// Check the current plan for every scoped request, not just when a page loads.
+app.use('/api/users/:uuid', (req, res, next) => {
+  if (req.get('X-Dashboard-Scope')) return authAny(req, res, next);
+  next();
+}, wrap(async (req, _res, next) => {
+  if (req.get('X-Dashboard-Scope')) await requireDashboardScope(req);
+  next();
+}));
 
 // ---------- master data ----------
 const categoryRoute = (table) =>
@@ -1235,6 +1294,7 @@ app.post(
   auth,
   wrap(async (req, res) => {
     const user = await getUser(req.params.uuid);
+    if (user.role === 'business') throw new HttpError(403, 'Use the dashboard plan checkout.');
     await requireApprovedKyc(user.id);
     const plan = PLANS[user.role];
     if (!plan) throw new HttpError(403, 'No plan available for this role');
@@ -1385,6 +1445,7 @@ app.post(
   wrap(async (req, res) => {
     if (!isPayuConfigured()) throw new HttpError(503, 'PayU is not configured on the server');
     const user = await getUser(req.auth.sub);
+    if (user.role === 'business') throw new HttpError(403, 'Use the dashboard plan checkout.');
     await requireApprovedKyc(user.id);
     const plan = PLANS[user.role];
     if (!plan) throw new HttpError(403, 'No plan available for this role');
@@ -2513,14 +2574,14 @@ const getQuotaForUser = async (userId) => {
 app.get(
   '/api/users/:uuid/listings',
   auth,
+  requireListingAccess,
   wrap(async (req, res) => {
     const quota = await getQuotaForUser(req.params.uuid);
-    const { data, error } = await supabase
-      .from('product_listings')
-      .select('*')
-      .eq('user_id', req.params.uuid)
-      .order('created_at', { ascending: false });
+    let query = supabase.from('product_listings').select('*').eq('user_id', req.params.uuid);
+    query = req.dashboardScope ? query.eq('dashboard_scope', req.dashboardScope) : query.is('dashboard_scope', null);
+    const { data, error } = await query.order('created_at', { ascending: false });
     if (!error) return res.json({ success: true, data, quota });
+    if (req.dashboardScope) db({ error });
 
     const fbRes = await supabase.from('user_samples').select('*').eq('user_id', req.params.uuid).order('created_at', { ascending: false });
     if (!fbRes.error && fbRes.data) {
@@ -2561,7 +2622,7 @@ app.get(
 app.post(
   '/api/users/:uuid/listings',
   auth,
-  requireActive,
+  requireListingAccess,
   wrap(async (req, res) => {
     const user = await getUser(req.params.uuid);
     const b = parse(listingSchema, req.body);
@@ -2578,6 +2639,7 @@ app.post(
     const baseListing = {
       user_id: user.id,
       role: user.role,
+      dashboard_scope: req.dashboardScope,
       title: b.title,
       category: b.category,
       sub_category: b.sub_category || null,
@@ -2604,6 +2666,8 @@ app.post(
     if (!insRes.error) {
       return res.status(201).json({ success: true, data: insRes.data, quota: await getQuotaForUser(user.id) });
     }
+
+    if (req.dashboardScope) db(insRes);
 
     // Fallback to user_samples ONLY if product_listings table does not exist yet
     const sampleUnit = UNIT_TO_SAMPLE_UNIT[b.unit.toLowerCase()] || 'sqfit';
@@ -2683,9 +2747,13 @@ app.post(
 app.delete(
   '/api/users/:uuid/listings/:listingId',
   auth,
+  requireListingAccess,
   wrap(async (req, res) => {
     if (!z.string().uuid().safeParse(req.params.listingId).success) throw new HttpError(400, 'Invalid listing id');
-    const res1 = await supabase.from('product_listings').delete().eq('id', req.params.listingId).eq('user_id', req.params.uuid);
+    let deletion = supabase.from('product_listings').delete().eq('id', req.params.listingId).eq('user_id', req.params.uuid);
+    deletion = req.dashboardScope ? deletion.eq('dashboard_scope', req.dashboardScope) : deletion.is('dashboard_scope', null);
+    const res1 = await deletion;
+    if (req.dashboardScope && res1.error) db(res1);
     if (res1.error) {
       const res2 = await supabase.from('user_samples').delete().eq('id', req.params.listingId).eq('user_id', req.params.uuid);
       if (res2.error && isMissingTableErr(res2.error)) {
@@ -2956,6 +3024,7 @@ app.get(
       .select('*')
       .eq('is_active', true)
       .eq('is_private', false)
+      .is('dashboard_scope', null)
       .order('created_at', { ascending: false })
       .limit(180);
 
@@ -4704,6 +4773,28 @@ app.get(
     res.json({ success: true, due: rows.length, notified });
   }),
 );
+
+registerDashboardPayments(app, {
+  supabase, auth, wrap, db, HttpError, getUser, requireApprovedKyc,
+  resolveReturnOrigin, publicApi: API_PUBLIC_URL, getAccess: getDashboardAccess,
+});
+
+// A logged-in account can open the free client service without logging out.
+// The authenticated account determines the phone; no client-supplied identity is trusted.
+app.post('/api/dashboard/interagood', auth, wrap(async (req, res) => {
+  const user = await getUser(req.auth.sub);
+  if (user.kyc_status !== 'approved') return res.json({ success: true, client_login_required: true });
+  let client = db(await supabase.from('clients').select('id, name, phone, location_name, profile_photo_url')
+    .eq('phone', user.phone).maybeSingle());
+  if (!client) {
+    const inserted = await supabase.from('clients').insert({ phone: user.phone,
+      name: user.full_name || user.username || 'Member' }).select('id, name, phone, location_name, profile_photo_url').single();
+    if (inserted.error?.code === '23505') {
+      client = db(await supabase.from('clients').select('id, name, phone, location_name, profile_photo_url').eq('phone', user.phone).single());
+    } else client = db(inserted);
+  }
+  res.json({ success: true, token: clientToken(client.id), client });
+}));
 
 // ---------- errors ----------
 app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Route not found')));

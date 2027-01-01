@@ -6,7 +6,8 @@ ALTER TABLE public.users
 
 ALTER TABLE public.kyc_verifications DROP CONSTRAINT IF EXISTS kyc_verifications_role_check;
 ALTER TABLE public.kyc_verifications
-  ADD CONSTRAINT kyc_verifications_role_check
+  ADD CONSTRAINT
+
   CHECK (role IN ('partner', 'supplier', 'architect', 'business'));
 
 NOTIFY pgrst, 'reload schema';
