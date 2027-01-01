@@ -4783,6 +4783,9 @@ registerDashboardPayments(app, {
 // The authenticated account determines the phone; no client-supplied identity is trusted.
 app.post('/api/dashboard/interagood', auth, wrap(async (req, res) => {
   const user = await getUser(req.auth.sub);
+  if (!['business', 'supplier', 'client'].includes(user.role)) {
+    throw new HttpError(403, 'Your account dashboard is separate from InteraGood services.');
+  }
   if (user.kyc_status !== 'approved') return res.json({ success: true, client_login_required: true });
   let client = db(await supabase.from('clients').select('id, name, phone, location_name, profile_photo_url')
     .eq('phone', user.phone).maybeSingle());

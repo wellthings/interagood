@@ -8,13 +8,14 @@ export const DASHBOARD_PLANS = Object.freeze({
 
 export function dashboardAccess(user, membership, now = Date.now()) {
   const eligible = ['business', 'supplier'].includes(user?.role);
+  const restrictedRole = ['partner', 'architect', 'site_inspector'].includes(user?.role);
   const starts = Date.parse(membership?.starts_at);
   const expires = Date.parse(membership?.expires_at);
   const active = eligible && user?.kyc_status === 'approved' && membership?.status === 'active' &&
     Number.isFinite(starts) && Number.isFinite(expires) &&
     starts <= now && expires > now && !!DASHBOARD_PLANS[membership?.plan];
   return {
-    interagood: true,
+    interagood: !restrictedRole,
     supplier: user?.role === 'supplier',
     business: active && ['business', 'both'].includes(membership.plan),
     property: active && ['property', 'both'].includes(membership.plan),

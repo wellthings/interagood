@@ -43,6 +43,13 @@ test('restricted roles and clients cannot use business memberships', () => {
   }
   assert.equal(dashboardAccess(null, null, now).registration_required, true);
 });
+test('partner, architect and site inspector cannot access free InteraGood services', () => {
+  for (const role of ['partner', 'architect', 'site_inspector']) {
+    const access = dashboardAccess({ role, kyc_status: 'approved' }, paid('both'), now);
+    assert.equal(access.interagood, false);
+    assert.equal(access.eligible, false);
+  }
+});
 
 test('three-month validity clamps month ends and preserves time', () => {
   assert.equal(addPlanMonths('2027-01-31T12:34:56Z'), '2027-04-30T12:34:56.000Z');
